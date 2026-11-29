@@ -299,6 +299,31 @@ class NativeServerThinkTests(unittest.TestCase):
         self.assertEqual(result["finish_reason"], "stop")
         self.assertEqual(server.client.calls, [True])
 
+    def test_native_auto_rejects_mixed_output_before_stream_can_ship_call(self) -> None:
+        from orbit.runtime import native_auto
+
+        client = _FakeClient(thinking=False)
+        unowned_call = {"id": "id", "type": "function",
+                        "function": {"name": "list_directory", "arguments": "{}"}}
+        client.complete_chat_text = lambda *args, **kwargs: _FakeCompletion(
+            content="This text would be suppressed by the stream.", tool_calls=(unowned_call,))
+        server = OrbitNativeServer(client=client, model_alias="m")
+        with self.assertRaisesRegex(RuntimeError, "cannot mix visible text"):
+            server.complete(parse_chat_request({
+                "messages": [{"role": "system", "content": native_auto.SYSTEM_PROMPT},
+                             {"role": "user", "content": "List a directory."}],
+                "tools": native_auto.catalog(("list_directory",)),
+            }))
+
+        client.complete_chat_text = lambda *args, **kwargs: _FakeCompletion(
+            content="Cancelled mixed text.", timings=_FakeTimings(cancelled=True), tool_calls=(unowned_call,))
+        stopped = server.complete(parse_chat_request({
+            "messages": [{"role": "system", "content": native_auto.SYSTEM_PROMPT},
+                         {"role": "user", "content": "List a directory."}],
+            "tools": native_auto.catalog(("list_directory",)),
+        }))
+        self.assertEqual(stopped["finish_reason"], "cancelled")
+
     def test_allow_mtp_flag_is_passed_to_native_client(self) -> None:
         server = OrbitNativeServer(client=_FakeClient(thinking=False), model_alias="m")
 

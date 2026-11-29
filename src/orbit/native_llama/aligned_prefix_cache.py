@@ -7,6 +7,7 @@ import os
 from typing import Any, Mapping
 
 PREFIX_TOKENS = 1024
+INKLING_AUTO_PREFIX_TOKENS = 768
 MAX_CHECKPOINT_BYTES = 256 * 1024 * 1024
 
 
@@ -54,7 +55,8 @@ class Snapshot:
 
 
 class AlignedPrefixCache:
-    def __init__(self) -> None:
+    def __init__(self, *, prefix_tokens: int = PREFIX_TOKENS) -> None:
+        self.prefix_tokens = prefix_tokens
         self.snapshot: Snapshot | None = None
         self.captures = 0
         self.restores = 0
@@ -68,11 +70,11 @@ class AlignedPrefixCache:
         saved = self.snapshot
         return bool(saved is not None and saved.identity == identity
                     and 0 < len(saved.data) <= MAX_CHECKPOINT_BYTES
-                    and len(prompt) > PREFIX_TOKENS
-                    and tuple(prompt[:PREFIX_TOKENS]) == saved.tokens)
+                    and len(prompt) > self.prefix_tokens
+                    and tuple(prompt[:self.prefix_tokens]) == saved.tokens)
 
     def capture(self, lib: Any, ctx: Any, prefix: list[int], identity: str) -> bool:
-        if len(prefix) != PREFIX_TOKENS or not ctx:
+        if len(prefix) != self.prefix_tokens or not ctx:
             return False
         try:
             size = int(lib.llama_state_seq_get_size(ctx, 0))

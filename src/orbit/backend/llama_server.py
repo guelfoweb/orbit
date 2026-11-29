@@ -26,6 +26,7 @@ from .payloads import (
     build_chat_payload,
 )
 from orbit.final_prefix_config import resolve_final_prefix_reuse
+from orbit.native_llama.model_profiles import INKLING2_IQ1S_PROFILE_ID
 from orbit.native_llama.qwen_route_prefix import resolve_qwen_route_prefix_reuse
 from orbit.native_llama.qwen36_shell_tool_prefix import (
     exact_qwen36_shell_tool_schema,
@@ -35,6 +36,8 @@ from orbit.native_llama.ornith_route_prefix import resolve_ornith_route_prefix_r
 from orbit.native_llama.qwen3_coder_route_prefix import resolve_qwen3_coder_route_prefix_reuse
 from orbit.native_llama.prefix_anchor import prefix_anchor_enabled
 from orbit.runtime.history_serialization import serialize_profile_messages
+from orbit.runtime.native_auto import MIXED_OUTPUT_ERROR, PROTOCOL as NATIVE_AUTO_TOOLS_PROTOCOL
+from orbit.runtime.native_auto import is_request as is_native_auto_request
 from orbit.runtime.analysis_runtime import (
     ANALYSIS_FINISH_PHASE,
     ANALYSIS_PLAN_PHASE,
@@ -61,7 +64,7 @@ class LlamaServerError(RecoverableBackendError):
 # runtimes that decide what to do about it. The text comes from `chat.cpp`'s
 # parser and is stable; a wording change turns a repairable failure back into
 # a fatal one, which is the safe direction to fail.
-_TOOL_CALL_PARSE_MARKERS = ("failed to parse input at pos",)
+_TOOL_CALL_PARSE_MARKERS = ("failed to parse input at pos", MIXED_OUTPUT_ERROR.lower())
 
 
 class LlamaServerToolCallParseError(LlamaServerError, ToolCallParseError):
@@ -148,6 +151,7 @@ class LlamaServerBackend:
                     payload,
                     on_delta=lambda _text: None,
                     on_progress=None,
+                    **({"allow_text_tool_calls": False} if tools and is_native_auto_request(messages) else {}),
                 )
             )
         return self._observe_call(lambda: _parse_chat_result(self._post_json("/v1/chat/completions", payload)))
@@ -199,6 +203,7 @@ class LlamaServerBackend:
                     payload,
                     on_delta=on_delta,
                     on_progress=on_progress,
+                    **({"allow_text_tool_calls": False} if tools and is_native_auto_request(messages) else {}),
                 )
             )
         return self._observe_call(
@@ -355,6 +360,24 @@ class LlamaServerBackend:
         props = self._props_or_empty()
         return (props.get("backend") == "orbit-native"
                 and props.get("compact_document_workflow") == "inkling-v1")
+
+    def supports_native_auto_tools(self) -> bool:
+        props = self._props_or_empty()
+        compatibility = props.get("model_compatibility")
+        acceleration = props.get("acceleration")
+        return (
+            props.get("backend") == "orbit-native"
+            and props.get("native_auto_tools_protocol") == NATIVE_AUTO_TOOLS_PROTOCOL
+            and props.get("mtp_enabled") is False
+            and isinstance(acceleration, dict)
+            and acceleration.get("active") == "cpu"
+            and isinstance(compatibility, dict)
+            and compatibility.get("compatibility_profile") == INKLING2_IQ1S_PROFILE_ID
+            and compatibility.get("verified") is True
+            and compatibility.get("tool_call_protocol") == "inkling2-native"
+            and compatibility.get("chat_bridge_revision_bound") is True
+            and compatibility.get("chat_bridge_loaded") is True
+        )
 
     def uses_native_separated_reasoning(self) -> bool:
         compatibility = self._props_or_empty().get("model_compatibility")
@@ -595,6 +618,7 @@ class LlamaServerBackend:
         on_delta: Callable[[str], None],
         on_progress: Callable[[StreamProgress], None] | None,
         literal_content: bool = False,
+        allow_text_tool_calls: bool = True,
     ) -> ChatResult:
         body = json.dumps(payload).encode("utf-8")
         request = Request(
@@ -611,6 +635,7 @@ class LlamaServerBackend:
                     on_delta=on_delta,
                     on_progress=on_progress,
                     literal_content=literal_content,
+                    allow_text_tool_calls=allow_text_tool_calls,
                     request_started_ns=request_started_ns,
                 )
         except HTTPError as exc:
@@ -776,6 +801,7 @@ def _parse_native_stream(
     on_delta: Callable[[str], None],
     on_progress: Callable[[StreamProgress], None] | None,
     literal_content: bool = False,
+    allow_text_tool_calls: bool = True,
     request_started_ns: int | None = None,
 ) -> ChatResult:
     content_parts: list[str] = []
@@ -894,7 +920,7 @@ def _parse_native_stream(
         content_filter.finish()
     content = "".join(content_parts)
     tool_calls = [tool_calls_by_index[index] for index in sorted(tool_calls_by_index)]
-    if not literal_content:
+    if not literal_content and allow_text_tool_calls:
         parsed_raw_tool_calls = _parse_raw_tool_call_content(content)
         if not tool_calls and parsed_raw_tool_calls:
             tool_calls = parsed_raw_tool_calls

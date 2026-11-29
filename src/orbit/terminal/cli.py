@@ -7,7 +7,8 @@ from urllib.parse import urlparse
 import time
 
 from orbit import __version__
-from orbit.backend.llama_server import LlamaServerBackend, LlamaServerError
+from orbit.backend.base import RecoverableBackendError
+from orbit.backend.llama_server import LlamaServerBackend
 from orbit.dev.bench_core import main as bench_core_main
 from orbit.dev.release_confidence import main as release_confidence_main
 from orbit.native_llama.download_cli import main as native_download_main
@@ -370,7 +371,7 @@ def _run_one_shot(
         renderer.finish()
         print(runtime_error_text(exc), file=sys.stderr)
         return 1
-    except LlamaServerError as exc:
+    except RecoverableBackendError as exc:
         renderer.finish()
         print(runtime_error_text(exc), file=sys.stderr)
         return 1

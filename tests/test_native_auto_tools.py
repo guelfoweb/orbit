@@ -1,0 +1,204 @@
+from dataclasses import replace
+from contextlib import redirect_stderr, redirect_stdout
+from io import StringIO
+from types import SimpleNamespace
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import Mock, patch
+
+from orbit.backend import ChatResult
+from orbit.backend.base import RecoverableBackendError, ToolCallParseError
+from orbit.backend.llama_server import LlamaServerBackend, _parse_native_stream
+from orbit.native_llama.model_profiles import INKLING2_IQ1S_PROFILE_ID
+from orbit.runtime import ChatRuntime, native_auto
+from orbit.runtime.tools import ToolResult
+from orbit.runtime.tools import tool_definitions
+from orbit.terminal.config import AppConfig
+from orbit.terminal.repl import Repl
+
+
+def _result(content="", *, finish="stop", calls=()):
+    return ChatResult(content, "test", finish, list(calls), 100, 20, 0, None, None)
+
+
+def _call(name="list_directory", arguments='{"path":"."}'):
+    return {"id": "test-call", "type": "function",
+            "function": {"name": name, "arguments": arguments}}
+
+
+class FakeBackend:
+    thinking = False
+    reasoning_effort = None
+
+    def __init__(self, result):
+        self.result = result
+        self.requests = []
+
+    def supports_native_auto_tools(self):
+        return True
+
+    def chat(self, messages, **kwargs):
+        self.requests.append((messages, kwargs["tools"]))
+        return self.result
+
+    def chat_stream(self, messages, **kwargs):
+        return self.chat(messages, **kwargs)
+
+
+class NativeAutoToolsTests(unittest.TestCase):
+    def test_backend_requires_exact_verified_cpu_profile(self):
+        backend = LlamaServerBackend(base_url="http://127.0.0.1:12120", timeout=1)
+        props = {
+            "backend": "orbit-native",
+            "native_auto_tools_protocol": native_auto.PROTOCOL,
+            "mtp_enabled": False,
+            "acceleration": {"active": "cpu"},
+            "model_compatibility": {
+                "compatibility_profile": INKLING2_IQ1S_PROFILE_ID, "verified": True,
+                "chat_bridge_revision_bound": True, "chat_bridge_loaded": True,
+                "tool_call_protocol": "inkling2-native",
+            },
+        }
+        with patch.object(backend, "_props_or_empty", return_value=props):
+            self.assertTrue(backend.supports_native_auto_tools())
+            del props["native_auto_tools_protocol"]
+            self.assertFalse(backend.supports_native_auto_tools())
+            props["native_auto_tools_protocol"] = native_auto.PROTOCOL
+            for key in ("verified", "chat_bridge_revision_bound", "chat_bridge_loaded"):
+                with self.subTest(key=key):
+                    props["model_compatibility"][key] = False
+                    self.assertFalse(backend.supports_native_auto_tools())
+                    props["model_compatibility"][key] = True
+            props["acceleration"]["active"] = "intel-gpu"
+            self.assertFalse(backend.supports_native_auto_tools())
+
+    def test_native_text_completes_in_one_call_with_all_tools_visible(self):
+        backend = FakeBackend(_result("A concise answer."))
+        runtime = ChatRuntime(backend)
+        visible, steps = [], []
+        result = runtime.ask_auto("Explain antipodes.", workdir=".", temperature=0,
+                                  max_tokens=2048, on_final_delta=visible.append, on_model_step=steps.append)
+        self.assertEqual(result.content, "A concise answer.")
+        self.assertEqual(visible, [result.content])
+        self.assertEqual(len(backend.requests), 1)
+        self.assertEqual(steps[0].phase, "native_auto")
+        self.assertEqual(runtime.messages[-1], {"role": "assistant", "content": result.content})
+        tools = {tool["function"]["name"]: tool["function"]["parameters"]
+                 for tool in backend.requests[0][1]}
+        for original in tool_definitions():
+            function = original["function"]
+            self.assertEqual(tools[function["name"]]["properties"].keys(),
+                             function["parameters"]["properties"].keys())
+
+    def test_structured_native_call_uses_existing_tool_loop(self):
+        backend = FakeBackend(_result(finish="tool_calls", calls=[_call()]))
+        runtime = ChatRuntime(backend)
+        final = _result("Read result.")
+        with TemporaryDirectory() as tmp, patch.object(runtime, "_run_tool_loop_for_request", return_value=final) as loop:
+            result = runtime.ask_auto("List this directory.", workdir=Path(tmp), temperature=0, max_tokens=2048)
+        self.assertEqual(result.content, final.content)
+        self.assertEqual(loop.call_args.kwargs["initial_tool_calls"], _call())
+        self.assertEqual(loop.call_args.kwargs["initial_finish_reason"], "tool_calls")
+
+    def test_partial_mixed_and_out_of_catalog_results_have_no_dispatch(self):
+        normal = _result(finish="tool_calls", calls=[_call()])
+        for result in (
+            replace(normal, finish_reason="length"),
+            replace(normal, finish_reason="stop"),
+            replace(normal, finish_reason=None),
+            replace(normal, content="A mixed frame."),
+            replace(normal, tool_calls=[_call(), _call()]),
+            replace(normal, tool_calls=[_call("fetch_url")]),
+        ):
+            with self.subTest(result=result), patch.object(ChatRuntime, "_run_tool_loop_for_request") as loop:
+                runtime = ChatRuntime(FakeBackend(result))
+                with self.assertRaises(RecoverableBackendError):
+                    runtime.ask_auto("Do the requested action.", workdir=".", temperature=0, max_tokens=2048,
+                                     allowed_tool_names=("list_directory",))
+                loop.assert_not_called()
+
+    def test_model_can_continue_after_observation_with_same_executor(self):
+        responses = iter((
+            _result(finish="tool_calls", calls=[_call()]),
+            _result(finish="tool_calls", calls=[_call("exec_shell_full_command", '{"command":"cat note.txt"}')]),
+        ))
+        backend = FakeBackend(_result())
+        def answer(messages, **kwargs):
+            backend.requests.append((messages, kwargs.get("tools")))
+            return next(responses, _result("The file contains Cedar-4207."))
+        backend.chat = answer
+        steps = []
+        runtime = ChatRuntime(backend)
+        with TemporaryDirectory() as tmp, patch("orbit.runtime.tool_backends.execute_tool", side_effect=[
+            ToolResult("list_directory", "note.txt"),
+            ToolResult("exec_shell_full_command", "Cedar-4207"),
+        ]) as execute:
+            result = runtime.ask_auto("Read note.txt.", workdir=Path(tmp), temperature=0, max_tokens=2048,
+                                      on_model_step=steps.append)
+        self.assertIn("Cedar-4207", result.content)
+        self.assertEqual(execute.call_count, 2)
+        self.assertEqual([step.phase for step in steps[:2]], ["native_auto", "native_auto_after_tool"])
+        self.assertEqual(next(message["content"] for message in backend.requests[1][0]
+                              if message["role"] == "tool"), "note.txt")
+
+    def test_native_text_is_not_coerced_into_an_executable_call(self):
+        text = '<|tool_call>call:list_directory{}<tool_call|>'
+        wire = [
+            b"event: delta\n", b"data: " + json.dumps({"text": text}).encode() + b"\n", b"\n",
+            b"event: done\n", b'data: {"finish_reason":"stop"}\n', b"\n",
+        ]
+        legacy = _parse_native_stream(wire, on_delta=lambda chunk: None, on_progress=None)
+        self.assertEqual(legacy.tool_calls[0]["function"]["name"], "list_directory")
+        result = _parse_native_stream(wire, on_delta=lambda chunk: None, on_progress=None, allow_text_tool_calls=False)
+        self.assertFalse(result.tool_calls)
+        self.assertEqual(result.content, text)
+
+    def test_observation_is_bounded_from_the_exact_attested_read(self):
+        record = SimpleNamespace(tool_call_id="call", user_turn_id="turn", tool_name="list_directory")
+        store = Mock()
+        store.records = {"evidence-id": record}
+        store.reattest_exact.return_value = "X" * 1600
+        messages = [{"role": "tool", "evidence_id": "evidence-id", "content": "reference",
+                     "tool_call_id": "call", "user_turn_id": "turn", "name": "list_directory"}]
+        native_auto.restore_latest_observation(messages, store)
+        self.assertEqual(messages[-1]["content"], "X" * 1496 + "\n[…]")
+        store.reattest_exact.assert_called_once_with("evidence-id", expected_reference="reference")
+        store.raw_excerpt.assert_not_called()
+
+    def test_rejected_followup_preserves_observation_as_no_tool_final(self):
+        for followup in (_result('{"command":"pwd"}'), ToolCallParseError("Invalid frame")):
+            with self.subTest(followup=followup), TemporaryDirectory() as tmp:
+                backend = FakeBackend(_result())
+                responses = iter((_result(finish="tool_calls", calls=[_call()]), followup))
+                def answer(messages, **kwargs):
+                    value = next(responses, _result("Found note.txt."))
+                    if isinstance(value, Exception):
+                        raise value
+                    return value
+                backend.chat = answer
+                runtime = ChatRuntime(backend)
+                with patch("orbit.runtime.tool_backends.execute_tool", return_value=ToolResult(
+                        "list_directory", "note.txt")) as execute:
+                    result = runtime.ask_auto("List this directory.", workdir=Path(tmp), temperature=0, max_tokens=256)
+                self.assertEqual(execute.call_count, 1)
+                self.assertEqual(result.content, "Found note.txt.")
+
+    def test_analysis_is_a_handoff_and_never_an_executable_tool(self):
+        result = _result(finish="tool_calls", calls=[_call(native_auto.ANALYSIS_TOOL, '{"path":"sample.txt"}')])
+        runtime = ChatRuntime(FakeBackend(result))
+        with patch.object(runtime, "_run_tool_loop_for_request") as loop:
+            runtime.ask_auto("Investigate this artifact.", workdir=".", temperature=0, max_tokens=2048)
+            loop.assert_not_called()
+        self.assertEqual(runtime.last_analysis_request, "sample.txt")
+
+    def test_repl_discards_failed_turn_and_stays_available(self):
+        backend = FakeBackend(_result(finish="length", calls=[_call()]))
+        runtime = ChatRuntime(backend)
+        repl = Repl(runtime=runtime, backend=backend, config=AppConfig(think=False))
+        stderr = StringIO()
+        with redirect_stdout(StringIO()), redirect_stderr(stderr):
+            repl._ask("List a directory.")
+        self.assertIn("single native AUTO tool call", stderr.getvalue())
+        self.assertEqual(runtime.messages, [])

@@ -8,6 +8,7 @@ import re
 
 from orbit.backend import ChatBackend, ChatResult
 from orbit.backend.base import Message, RecoverableBackendError, StreamConsumerAbort, StreamProgress
+from orbit.runtime import native_auto
 from orbit.runtime.capabilities import LocalCapabilities, discover_local_capabilities
 from orbit.runtime.client_state import ClientState
 from orbit.runtime.command_evidence import AcquiredEvidence
@@ -67,6 +68,7 @@ from orbit.runtime.kv_diag import (
 )
 from orbit.runtime.media import AudioInput, ImageInput
 from orbit.runtime.messages import (
+    DEFAULT_SYSTEM_PROMPT,
     TOOL_CALL_JSON_RETRY_PROMPT,
     message_content,
     with_chat_system_prompt,
@@ -102,6 +104,7 @@ from orbit.runtime.tool_result_compaction import (
 )
 from orbit.runtime.tools import ToolResult
 from orbit.runtime.turn_trace import ModelPhaseStart, ModelStepMetrics
+from orbit.tool_contract_config import resolve_tool_call_canonical_gate
 
 
 FINAL_FROM_TOOL_COMPACT_MIN_RAW_CHARS = 512
@@ -603,6 +606,29 @@ class ChatRuntime:
                 tool_names=("exec_shell_full_command",),
             )
             return self._remember_visible_result_streamed(_visible_delta, _delta_sink, _tool_loop_result_value(bundle))
+        auto_tools = self._native_auto_catalog(allowed_tool_names)
+        if auto_tools:
+            first = self._request_native_auto(
+                auto_tools, temperature=temperature, max_tokens=max_tokens, on_progress=on_progress,
+                on_model_step=on_model_step, on_phase_start=on_phase_start,
+            )
+            call, analysis = native_auto.admit(first, auto_tools)
+            if analysis is not None:
+                self.last_analysis_request = analysis
+            elif call is not None:
+                bundle = self._run_tool_loop_for_request(
+                    temperature=temperature, max_tokens=max_tokens, workdir=workdir, max_loops=max_loops,
+                    on_final_delta=on_final_delta, on_progress=on_progress, on_tool_call=on_tool_call,
+                    on_tool_result=on_tool_result, on_model_step=on_model_step, on_phase_start=on_phase_start,
+                    tool_names=allowed_tool_names, initial_tool_calls=call, initial_finish_reason=first.finish_reason,
+                    allow_native_auto_followup=True,
+                )
+                first = _tool_loop_result_value(bundle)
+            else:
+                self.messages.append({"role": "assistant", "content": first.content})
+                if on_final_delta is not None:
+                    on_final_delta(first.content)
+            return self._remember_visible_result_streamed(_visible_delta, _delta_sink, first)
         command_max_tokens = reasoning_decision_budget(
             resolve_max_tokens("route", max_tokens), self.backend,
         )
@@ -958,6 +984,38 @@ class ChatRuntime:
             return result
         return replace(result, content=rendered)
 
+    def _native_auto_catalog(self, allowed_tool_names):
+        if (self.thinking_mode or getattr(self.backend, "reasoning_effort", None) not in (None, "none")
+                or self.system_prompt not in (None, DEFAULT_SYSTEM_PROMPT)
+                or not resolve_tool_call_canonical_gate().enabled):
+            return []
+        supported = getattr(self.backend, "supports_native_auto_tools", None)
+        return native_auto.catalog(allowed_tool_names) if callable(supported) and supported() else []
+
+    def _request_native_auto(self, tools, *, temperature, max_tokens, on_progress, on_model_step, on_phase_start,
+                             after_tool=False):
+        messages = with_chat_system_prompt(self.messages)
+        messages[0]["content"] = native_auto.SYSTEM_PROMPT
+        native_auto.restore_latest_observation(messages, self.evidence_store)
+        if after_tool:
+            messages.append({"role": "system", "content": native_auto.FOLLOWUP_PROMPT})
+        phase = "native_auto_after_tool" if after_tool else "native_auto"
+        loop = 2 if after_tool else 1
+        max_tokens = reasoning_decision_budget(resolve_max_tokens("chat", max_tokens), self.backend)
+        if on_phase_start is not None:
+            on_phase_start(ModelPhaseStart(phase, streamed=False, attempt=loop, reason="tool_decision"))
+        with model_call_context(phase=phase, tools_mode="on"), self._temporary_backend_thinking(False):
+            if on_progress is None:
+                result = self.backend.chat(messages, temperature=temperature, max_tokens=max_tokens, tools=tools)
+            else:
+                result = self.backend.chat_stream(
+                    messages, temperature=temperature, max_tokens=max_tokens, tools=tools,
+                    on_delta=lambda _text: None, on_progress=on_progress,
+                )
+        if on_model_step is not None:
+            on_model_step(ModelStepMetrics.from_result(loop=loop, result=result, phase=phase))
+        return result
+
     def _select_compact_document(self, workdir, allowed_tool_names):
         if (self.thinking_mode or getattr(self.backend, "reasoning_effort", None) not in (None, "none")
                 or (allowed_tool_names is not None and SHELL not in allowed_tool_names)):
@@ -1150,6 +1208,7 @@ class ChatRuntime:
         tool_names: tuple[str, ...] | None,
         initial_tool_calls: list[dict[str, object]] | dict[str, object] | None = None,
         initial_finish_reason: str | None = None,
+        allow_native_auto_followup: bool = False,
         ):
         return self._tool_loop_environment().run(
             temperature=temperature,
@@ -1165,6 +1224,7 @@ class ChatRuntime:
             tool_names=tool_names,
             initial_tool_calls=initial_tool_calls,
             initial_finish_reason=initial_finish_reason,
+            allow_native_auto_followup=allow_native_auto_followup,
             local_capabilities=self.local_capabilities,
             user_turn_id=self.current_user_turn_id,
         )
@@ -2093,6 +2153,8 @@ def _phase_may_require_next_action(phase: str | None) -> bool:
     return phase in {
         "route",
         "route_retry",
+        "native_auto",
+        "native_auto_after_tool",
         "tool_plan",
         "tool_call",
         "tool_call_json_retry",

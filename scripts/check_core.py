@@ -13,6 +13,7 @@ MODULES = (
     "tests.test_tool_healing",
     "tests.test_tool_completion_authority",
     "tests.test_native_server_protocol",
+    "tests.test_native_auto_tools",
     "tests.test_native_model_profiles",
     "tests.test_llama_server_backend",
     "tests.test_qualification_core",

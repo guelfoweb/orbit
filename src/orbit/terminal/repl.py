@@ -6,7 +6,7 @@ from pathlib import Path
 from dataclasses import asdict, dataclass, field, replace
 from typing import Callable
 
-from orbit.backend.base import ChatResult, StreamPromptMetrics
+from orbit.backend.base import ChatResult, RecoverableBackendError, StreamPromptMetrics
 from orbit.backend.llama_server import LlamaServerBackend, LlamaServerError
 from orbit.runtime import ChatRuntime
 from orbit.runtime.analysis_runtime import (
@@ -347,7 +347,7 @@ class Repl:
             self.runtime.restore_message_count(checkpoint)
             print(dim("cancelled"), flush=True)
             return
-        except (ContextAdmissionError, LlamaServerError, TimeoutError) as exc:
+        except (ContextAdmissionError, RecoverableBackendError, TimeoutError) as exc:
             renderer.finish()
             self.runtime.restore_message_count(checkpoint)
             print(runtime_error_text(exc), file=sys.stderr)

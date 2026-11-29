@@ -131,6 +131,14 @@ orbit download unsloth/Inkling-2-Mini-GGUF/Inkling-2-Mini-UD-IQ2_XXS.gguf --mode
 Both lighter variants use the same compact PDF and DOCX workflow as Q4 in
 the [GUI and CLI](gui/README.md#documents), including follow-up questions.
 
+On the verified IQ1_S CPU profile with All tools and minimum reasoning effort,
+Orbit lets Inkling reply directly or make a native tool call in one generation.
+Calls go through Orbit's existing argument, permission and execution checks.
+After a successful read-only observation, Inkling can use the evidence to
+answer or select one more action through the same checks.
+With the CPU layout above, consecutive AUTO turns can reuse an exact aligned
+768-token prefill checkpoint. The first turn evaluates the full prompt.
+
 Inkling accepts the named `reasoning_effort` values `none`, `minimal`, `low`,
 `medium`, `high`, `xhigh` and `max` in native CHAT requests. `max` and `xhigh`
 both map to 0.99 in this exact model's template. Explicit effort is passed to
