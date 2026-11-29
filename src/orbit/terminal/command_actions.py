@@ -12,6 +12,7 @@ from orbit.native_llama.paths import resolve_native_build_bin
 from orbit.runtime.command_evidence import AcquiredEvidence
 from orbit.runtime.directory_listing import execute_list_directory
 from orbit.runtime.document_search import literal_document_search_answer, search_document_snapshot
+from orbit.runtime.document_text import read_docx_text
 from orbit.runtime.document_tool import execute_read_file
 from orbit.runtime.file_tools import read_full_document_snapshot, read_pdf
 from orbit.runtime.full_document import FullDocumentSnapshot, attest_full_document_snapshot, parse_full_document_snapshot
@@ -51,7 +52,22 @@ def build_read_action(arguments: str, *, workdir: Path) -> CommandAction:
             prompt=prompt,
             evidence=AcquiredEvidence("fetch_url", {"url": source}, content, source),
         )
-    if Path(source).suffix.lower() == ".pdf":
+    suffix = Path(source).suffix.lower()
+    if suffix == ".docx":
+        content = read_docx_text(source, workdir=workdir)
+        if content.startswith("error:") or prompt is None:
+            return CommandAction(content)
+        return _with_optional_prompt(
+            content,
+            prompt=prompt,
+            evidence=AcquiredEvidence(
+                "exec_shell_full_command",
+                {"command": f"cat -- {shlex.quote(source)}"},
+                content,
+                source,
+            ),
+        )
+    if suffix == ".pdf":
         content = read_pdf(source, arguments={}, workdir=workdir)
         if content.startswith("error:") or prompt is None:
             return CommandAction(content)

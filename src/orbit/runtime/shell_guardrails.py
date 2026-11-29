@@ -11,15 +11,17 @@ from pathlib import Path
 from typing import Any
 
 from orbit.runtime.file_tools import (
+    MAX_CHUNK_FILE_BYTES,
     MAX_FULL_DOCUMENT_BYTES,
     PDF_CHUNK_CHARS,
     extract_pdf_text,
+    format_pdf_read_result,
     format_pdf_result,
     load_text_file,
     load_text_snapshot,
     read_file,
-    read_pdf,
 )
+from orbit.runtime.document_text import read_docx_text
 from orbit.runtime.document_tool import FILE_DISPLAY_MARKER, execute_read_file
 from orbit.runtime.path_guardrails import resolve_inside_workdir
 from orbit.runtime.web import html_to_text, search_web
@@ -348,6 +350,9 @@ def execute_exec_shell_full_command(arguments: dict[str, Any], *, workdir: Path,
     pdf_result = _read_pdf_target(raw_command, workdir=workdir)
     if pdf_result is not None:
         return _bounded_text(pdf_result, output_size)
+    docx_result = _read_exact_docx_target(raw_command, workdir=workdir)
+    if docx_result is not None:
+        return _bounded_text(docx_result, output_size)
     exact_text_result = _read_exact_cat_target(raw_command, workdir=workdir)
     if exact_text_result is not None:
         return exact_text_result
@@ -1034,14 +1039,16 @@ def _read_pdf_target(raw_command: str, *, workdir: Path) -> str | None:
     target = _first_pdf_target(tokens, workdir=workdir)
     if target is None:
         return None
+    if target.suffix.lower() != ".pdf":
+        return f"error: unsupported PDF file extension: {target.suffix.lower()}"
     text, method = extract_pdf_text(target)
     if not text.strip():
         return f"error: no text extracted from PDF: {target.name}"
-    filtered = _apply_pdf_text_filters(raw_command, target=target, text=text)
+    filtered = _apply_pdf_text_filters(raw_command, target=target, text=text, workdir=workdir)
     if filtered is None:
-        result = read_pdf(str(target.relative_to(workdir)), arguments={}, workdir=workdir)
-        if result.startswith("error:"):
-            return result
+        if len(text.encode("utf-8", errors="replace")) > MAX_CHUNK_FILE_BYTES:
+            return f"error: extracted PDF text too large: max {MAX_CHUNK_FILE_BYTES} bytes"
+        result = format_pdf_read_result(target, text, extractor=method)
         return "\n".join(
             [
                 "shell_output_pdf_text: true",
@@ -1083,7 +1090,7 @@ def _first_pdf_target(tokens: list[str], *, workdir: Path) -> Path | None:
     return None
 
 
-def _apply_pdf_text_filters(raw_command: str, *, target: Path, text: str) -> str | None:
+def _apply_pdf_text_filters(raw_command: str, *, target: Path, text: str, workdir: Path) -> str | None:
     try:
         stages = [shlex.split(stage) for stage in _split_shell_pipeline(raw_command)]
     except ValueError:
@@ -1091,16 +1098,16 @@ def _apply_pdf_text_filters(raw_command: str, *, target: Path, text: str) -> str
     if not stages:
         return None
     pdf_stage_index = -1
-    target_name = target.name
-    target_path = str(target)
     for index, stage in enumerate(stages):
-        if any(token.strip("'\"") in {target_name, target_path} or token.strip("'\"").endswith(f"/{target_name}") for token in stage):
+        if _first_pdf_target(stage, workdir=workdir) == target:
             pdf_stage_index = index
             break
     if pdf_stage_index < 0:
         return None
     current = text
-    for stage in stages[pdf_stage_index + 1 :]:
+    source_stage = stages[pdf_stage_index]
+    first = pdf_stage_index if _exact_edge_arguments(source_stage) is not None else pdf_stage_index + 1
+    for stage in stages[first:]:
         current = _apply_pdf_text_filter_stage(current, stage)
         if current is None:
             return None
@@ -1162,11 +1169,15 @@ def _apply_pdf_text_filter_stage(text: str, stage: list[str]) -> str | None:
 
 
 def _read_line_count_option(tokens: list[str], *, default: int) -> int:
+    if tokens and re.fullmatch(r"-[0-9]+", tokens[0]):
+        return _safe_int(tokens[0][1:], default)
     for index, token in enumerate(tokens):
-        if token == "-n" and index + 1 < len(tokens):
+        if token in ("-n", "--lines") and index + 1 < len(tokens):
             return max(0, _safe_int(tokens[index + 1], default))
         if token.startswith("-n") and len(token) > 2:
             return max(0, _safe_int(token[2:], default))
+        if token.startswith("--lines="):
+            return max(0, _safe_int(token.removeprefix("--lines="), default))
     return default
 
 
@@ -1219,6 +1230,38 @@ def _safe_int(value: str, default: int) -> int:
         return int(value)
     except ValueError:
         return default
+
+
+def _exact_edge_arguments(tokens: list[str]) -> tuple[str, int] | None:
+    if len(tokens) not in (2, 3, 4) or tokens[0] not in {"head", "tail"}:
+        return None
+    edge = "start" if tokens[0] == "head" else "end"
+    if len(tokens) == 2 or (len(tokens) == 3 and tokens[1] == "--"):
+        return edge, 10
+    option = re.fullmatch(r"(?:-n?|--lines=)([0-9]{1,6})", tokens[1]) if len(tokens) == 3 else None
+    if option is not None:
+        count = option[1]
+    elif len(tokens) == 4 and tokens[1] in ("-n", "--lines") and re.fullmatch(r"[0-9]{1,6}", tokens[2]):
+        count = tokens[2]
+    else:
+        return None
+    return edge, int(count)
+
+
+def _read_exact_docx_target(raw_command: str, *, workdir: Path) -> str | None:
+    try:
+        tokens = shlex.split(raw_command)
+    except ValueError:
+        return None
+    if not tokens or Path(tokens[-1]).suffix.lower() != ".docx":
+        return None
+    if tokens[0] == "cat" and (len(tokens) == 2 or len(tokens) == 3 and tokens[1] == "--"):
+        return read_docx_text(tokens[-1], workdir=workdir)
+    window = _exact_edge_arguments(tokens)
+    if window is None:
+        return None
+    edge, lines = window
+    return read_docx_text(tokens[-1], workdir=workdir, edge=edge, lines=lines)
 
 
 def _read_exact_cat_target(raw_command: str, *, workdir: Path) -> str | None:

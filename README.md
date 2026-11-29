@@ -161,6 +161,13 @@ for chat without tools and `/tools on` to restore access.
 | `/reset` | Clear the conversation and saved session. |
 | `/exit` | Close the client. |
 
+Use `/read "reports/Quarterly review.docx"` to preview Word main-body text.
+Add a question after the path to ask Orbit about the extracted text. The same
+command accepts PDFs with selectable text. Quote paths containing spaces.
+With tools on, workspace reads using `cat`, `head` and `tail` use the same
+document extractors. Large documents return bounded excerpts. Word reads
+support files up to 32 MiB and report the source SHA-256.
+
 ## ANALYSIS and its limits
 
 Use `/analysis path/to/artifact` to investigate one local artifact, and `/chat`
