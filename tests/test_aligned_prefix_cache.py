@@ -71,6 +71,10 @@ class AlignedPrefixCacheTests(unittest.TestCase):
             with patch('orbit.native_llama.aligned_prefix_cache.c_ubyte') as allocator:
                 self.assertFalse(self.capture());self.assertIsNone(self.cache.snapshot)
                 allocator.__mul__.assert_not_called()
+        self.lib.size = 4
+        with patch('orbit.native_llama.aligned_prefix_cache.c_ubyte') as allocator:
+            self.assertFalse(self.cache.capture(self.lib, 1, self.tokens, 'identity', max_bytes=3))
+            allocator.__mul__.assert_not_called()
 
     def test_partial_capture_and_restore_invalidate_checkpoint(self):
         self.lib.write=3;self.assertFalse(self.capture());self.assertIsNone(self.cache.snapshot)
@@ -214,6 +218,48 @@ class AlignedPrefixCacheTests(unittest.TestCase):
         c.tokenize.return_value=[9000,9001];c._session.cached_prompt_tokens=[]
         c._complete_prompt_standard('short',max_tokens=0,aligned_prefix_reuse=True)
         self.assertIsNotNone(self.cache.snapshot);self.assertEqual(self.cache.captures,1)
+
+    def test_iq1_restores_longest_exact_checkpoint_then_falls_back_to_shared_prefix(self):
+        c, ranges = self.standard_client()
+        c.model_profile.profile_id = INKLING2_IQ1S_PROFILE_ID
+        del c._aligned_prefix_cache
+        prompt = self.tokens[:971]
+        c.tokenize.return_value = prompt
+        c._complete_prompt_standard('prompt', max_tokens=0, aligned_prefix_reuse=True)
+        self.assertEqual(ranges, [(0, 768, 64), (768, 960, 64), (960, 971, 64)])
+        self.assertEqual(c._inkling_recent_prefix.snapshot.tokens, tuple(prompt[:960]))
+        ranges.clear()
+        c.tokenize.return_value = prompt[:967] + [5000] * 35
+        warm = c._complete_prompt_standard('follow-up', max_tokens=0, aligned_prefix_reuse=True)
+        self.assertEqual((warm.reused_prompt_tokens, warm.evaluated_prompt_tokens), (960, 42))
+        self.assertEqual(ranges, [(960, 1002, 64)])
+        ranges.clear()
+        c.tokenize.return_value = c.tokenize.return_value + [5000] * 40
+        warm = c._complete_prompt_standard('longer follow-up', max_tokens=0, aligned_prefix_reuse=True)
+        self.assertEqual(warm.reused_prompt_tokens, 960)
+        self.assertEqual(ranges, [(960, 1024, 64), (1024, 1042, 64)])
+        self.assertEqual(c._inkling_recent_prefix.prefix_tokens, 1024)
+        ranges.clear()
+        c.tokenize.return_value = prompt[:801] + [6000] * 170
+        other = c._complete_prompt_standard('different request', max_tokens=0, aligned_prefix_reuse=True)
+        self.assertEqual(other.reused_prompt_tokens, 768)
+        self.assertEqual(ranges, [(768, 960, 64), (960, 971, 64)])
+        self.assertEqual(c._inkling_recent_prefix.snapshot.tokens, tuple(c.tokenize.return_value[:960]))
+        c.reset_session_state()
+        self.assertIsNone(c._aligned_prefix_store().snapshot)
+        self.assertIsNone(c._inkling_recent_prefix.snapshot)
+
+    def test_iq1_failed_recent_restore_clears_memory_before_shared_copy(self):
+        c, _ = self.standard_client()
+        c.model_profile.profile_id = INKLING2_IQ1S_PROFILE_ID
+        del c._aligned_prefix_cache
+        c._complete_prompt_standard('prompt', max_tokens=0, aligned_prefix_reuse=True)
+        c._clear_target_memory = Mock()
+        self.lib.llama_state_seq_set_data = Mock(side_effect=[3, 4])
+        reused = c._prepare_memory_with_aligned_prefix(self.prompt, 'identity')
+        self.assertEqual(reused, 768)
+        self.assertEqual(c._clear_target_memory.call_count, 3)
+        self.assertIsNone(c._inkling_recent_prefix.snapshot)
 
     def test_partial_resident_append_does_not_create_a_non_cold_checkpoint(self):
         c,ranges=self.standard_client()

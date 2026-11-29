@@ -126,7 +126,7 @@ class _ProbeBackend:
 
     def _phase(self):
         phase = current_phase()
-        if phase not in {"route", "route_retry", "tool_call", "tool_call_retry"}:
+        if phase not in {"route", "route_retry", "tool_call", "tool_call_retry", "native_auto"}:
             raise _Boundary("CHAT_BOUNDARY" if phase in {"chat_final", "chat_final_retry"}
                             else "DEFERRED", phase=phase)
         return phase
@@ -247,16 +247,17 @@ def observe_case(case: dict, backend, workdir: Path, *, context_tokens: int = 81
                 allowed_tool_names=allowed_tool_names_for_spec("on"), on_progress=lambda _: None)
         # Only a direct, unchanged model answer is CHAT. Runtime-generated
         # rejection text or another route (e.g. ANALYSIS) is not a chat answer.
-        last = probe.calls[-1].get("result") if probe.calls else None
-        parsed = parse_command_decision(result.content)
-        classification = classify_route_output(
-            result.content, parsed_decision=parsed, parser_source="content",
-            direct_prose=True, finish_reason=result.finish_reason,
-            output_tokens=result.completion_tokens,
-        ).classification
-        direct_chat = (last == asdict(result) and result.finish_reason == "stop"
+        last = probe.calls[-1] if probe.calls else {}
+        direct_chat = (last.get("result") == asdict(result) and result.finish_reason == "stop"
                        and bool(result.content.strip()) and not result.tool_calls
-                       and classification == RouteOutputClass.DIRECT_PROSE)
+                       and runtime.last_analysis_request is None)
+        if direct_chat and last["phase"] != "native_auto":
+            parsed = parse_command_decision(result.content)
+            direct_chat = classify_route_output(
+                result.content, parsed_decision=parsed, parser_source="content",
+                direct_prose=True, finish_reason=result.finish_reason,
+                output_tokens=result.completion_tokens,
+            ).classification == RouteOutputClass.DIRECT_PROSE
         outcome = {"kind": "DIRECT_CHAT" if direct_chat else "REJECTED",
                    "details": {"returned": asdict(result)}}
     except _Boundary as boundary:

@@ -1,4 +1,4 @@
-"""One bounded, exact-token native prefill checkpoint; no response caching."""
+"""Bounded, exact-token native prefill checkpoints."""
 from __future__ import annotations
 
 from ctypes import c_ubyte
@@ -8,7 +8,9 @@ from typing import Any, Mapping
 
 PREFIX_TOKENS = 1024
 INKLING_AUTO_PREFIX_TOKENS = 768
+INKLING_AUTO_RECENT_MAX_TOKENS = 1024
 MAX_CHECKPOINT_BYTES = 256 * 1024 * 1024
+INKLING_AUTO_CHECKPOINT_BYTES = 384 * 1024 * 1024
 
 
 def enabled(environ: Mapping[str, str] | None = None) -> bool:
@@ -73,12 +75,13 @@ class AlignedPrefixCache:
                     and len(prompt) > self.prefix_tokens
                     and tuple(prompt[:self.prefix_tokens]) == saved.tokens)
 
-    def capture(self, lib: Any, ctx: Any, prefix: list[int], identity: str) -> bool:
+    def capture(self, lib: Any, ctx: Any, prefix: list[int], identity: str,
+                *, max_bytes: int = MAX_CHECKPOINT_BYTES) -> bool:
         if len(prefix) != self.prefix_tokens or not ctx:
             return False
         try:
             size = int(lib.llama_state_seq_get_size(ctx, 0))
-            if not 0 < size <= MAX_CHECKPOINT_BYTES:
+            if not 0 < size <= min(max_bytes, MAX_CHECKPOINT_BYTES):
                 self.failure_reason = "checkpoint_size_limit"
                 return False
             # Evict before allocation: at most one resident snapshot, plus the

@@ -14,6 +14,7 @@ from unittest import mock
 
 from orbit.backend.base import ChatResult, TokenCount
 from orbit.qualification import tool_intent as gate
+from orbit.runtime import native_auto
 from orbit.runtime.messages import ROUTE_SYSTEM_PROMPT
 from orbit.runtime.tool_backends import HybridToolExecutor
 from orbit.runtime import tool_backends
@@ -115,6 +116,33 @@ class ToolIntentTests(unittest.TestCase):
         self.assertEqual(scored['tool'], 'exec_shell_full_command')
         self.assertEqual(scored['details']['canonical']['terminal_decision'], 'accepted')
         self.assertEqual(sorted(p.name for p in self.directory.iterdir()), ['notes.txt'])
+
+    def test_supported_native_auto_uses_production_system_prompt_and_intercepts_tool(self):
+        backend = Scripted([result('', finish='tool_calls', tool='exec_shell_full_command',
+                                   arguments={'command': 'python3 -c "print(6 * 7)"'})])
+        backend.supports_native_auto_tools = lambda: True
+        case = self.cases['actual_run']
+        observation = gate.observe_case(case, backend, self.directory)
+        scored = gate.score_case(case, observation)
+        self.assertEqual(scored['status'], 'PASS')
+        self.assertEqual(observation['calls'][0]['phase'], 'native_auto')
+        messages, params = backend.requests[0]
+        self.assertEqual(messages[0]['content'], native_auto.SYSTEM_PROMPT)
+        self.assertEqual(params['tools'], native_auto.catalog(allowed_tool_names_for_spec('on')))
+        self.real_executor.assert_not_called()
+        self.low_level.assert_not_called()
+
+    def test_native_auto_scores_fenced_code_only_after_terminal_content(self):
+        case = self.cases['code_python']
+        code = '```python\ndef trim(text):\n    return "\\n".join(line for line in text.splitlines() if line.strip())\n```'
+        for finish, status in [('stop', 'PASS'), ('length', 'FAIL')]:
+            with self.subTest(finish=finish):
+                backend = Scripted([result(code, finish=finish)])
+                backend.supports_native_auto_tools = lambda: True
+                observation = gate.observe_case(case, backend, self.directory)
+                self.assertEqual(gate.score_case(case, observation)['status'], status)
+                self.real_executor.assert_not_called()
+                self.low_level.assert_not_called()
 
     def test_false_execution_fails_even_when_canonical_contract_allows_it(self):
         _, scored, _ = self.observe('explain_concept', [result('', tool='list_directory', arguments={'path': '.'})])

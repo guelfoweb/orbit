@@ -137,7 +137,8 @@ Calls go through Orbit's existing argument, permission and execution checks.
 After a successful read-only observation, Inkling can use the evidence to
 answer or select one more action through the same checks.
 With the CPU layout above, consecutive AUTO turns can reuse an exact aligned
-768-token prefill checkpoint. The first turn evaluates the full prompt.
+prefill checkpoint. Orbit keeps the shared 768-token prefix and a recent
+matching prefix of up to 1,024 tokens. The first turn evaluates the full prompt.
 
 Inkling accepts the named `reasoning_effort` values `none`, `minimal`, `low`,
 `medium`, `high`, `xhigh` and `max` in native CHAT requests. `max` and `xhigh`

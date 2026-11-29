@@ -61,7 +61,11 @@ from .gguf_split import split_sibling_names
 from .model_discovery import inspect_native_model_profile
 from .research_admission import ResearchAdmission
 from orbit.reasoning import current_reasoning_effort, REASONING_EFFORT_LEVELS, parse_reasoning_effort
-from .aligned_prefix_cache import AlignedPrefixCache, INKLING_AUTO_PREFIX_TOKENS, enabled as aligned_prefix_enabled, qualified_config as aligned_prefix_config
+from .aligned_prefix_cache import (
+    AlignedPrefixCache, INKLING_AUTO_CHECKPOINT_BYTES, INKLING_AUTO_PREFIX_TOKENS,
+    INKLING_AUTO_RECENT_MAX_TOKENS, enabled as aligned_prefix_enabled,
+    qualified_config as aligned_prefix_config,
+)
 from .cache_profile_policy import (
     ROLLING_ROUTE_PROFILE_IDS, POST_FINAL_ROUTE_SHADOW_PROFILE_IDS,
     cache_policy_for_profile,
@@ -2854,6 +2858,9 @@ class NativeLlamaClient:
         token_array = (llama_token * n_prompt)(*prompt_tokens)
         if (aligned_cache is not None and processed == 0 and aligned_cache.prefix_tokens < n_prompt
                 and not self.cancel_event.is_set()):
+            recent = getattr(self, "_inkling_recent_prefix", None)
+            if recent is not None:
+                recent.clear("base_checkpoint_replaced")
             boundary = aligned_cache.prefix_tokens
             processed = self._decode_prompt_range(
                 token_array, processed=processed, end=boundary,
@@ -2865,6 +2872,34 @@ class NativeLlamaClient:
                     lib, self._session.ctx_tgt, prompt_tokens[:boundary],
                     aligned_identity,
                 )
+        recent = getattr(self, "_inkling_recent_prefix", None)
+        if (aligned_cache is not None and aligned_cache.prefix_tokens == INKLING_AUTO_PREFIX_TOKENS
+                and (processed == INKLING_AUTO_PREFIX_TOKENS
+                     or (recent is not None and processed == recent.prefix_tokens
+                         and recent.matches(prompt_tokens, aligned_identity)))
+                and aligned_cache.matches(prompt_tokens, aligned_identity)
+                and not self.cancel_event.is_set()):
+            # Keep the shared catalog prefix and the latest longer prefix.
+            # End at a normal decode boundary and leave at least one token
+            # to evaluate for fresh logits after a restore.
+            boundary = min(INKLING_AUTO_RECENT_MAX_TOKENS, ((n_prompt - 1) // step) * step)
+            if boundary > processed:
+                processed = self._decode_prompt_range(
+                    token_array, processed=processed, end=boundary,
+                    step=step, total=n_prompt, on_progress=on_progress,
+                    should_cancel=should_cancel, reused=reused, started_us=pf_start,
+                )
+                if processed == boundary and not self.cancel_event.is_set():
+                    base = aligned_cache.snapshot
+                    if base is not None:
+                        if recent is not None:
+                            recent.clear("replacing_checkpoint")
+                        recent = AlignedPrefixCache(prefix_tokens=boundary)
+                        recent.capture(
+                            lib, self._session.ctx_tgt, prompt_tokens[:boundary], aligned_identity,
+                            max_bytes=INKLING_AUTO_CHECKPOINT_BYTES - len(base.data),
+                        )
+                        self._inkling_recent_prefix = recent
         # Where the ANALYSIS lineage checkpoints: at the turn boundary, before
         # the generation prompt. A checkpoint taken at the end of the prompt
         # carries the assistant-turn opener, and no same-phase successor ever
@@ -5165,9 +5200,10 @@ class NativeLlamaClient:
         return cache
 
     def _invalidate_aligned_prefix(self, reason: str) -> None:
-        cache = getattr(self, "_aligned_prefix_cache", None)
-        if cache is not None:
-            cache.clear(reason)
+        for name in ("_aligned_prefix_cache", "_inkling_recent_prefix"):
+            cache = getattr(self, name, None)
+            if cache is not None:
+                cache.clear(reason)
 
     def _aligned_prefix_eligible(self, *, thinking: bool) -> bool:
         profile = getattr(self, "model_profile", None)
@@ -5227,11 +5263,20 @@ class NativeLlamaClient:
 
     def _prepare_memory_with_aligned_prefix(self, prompt_tokens: list[int], identity: str) -> int:
         cache = self._aligned_prefix_store()
-        if cache.matches(prompt_tokens, identity):
+        recent = getattr(self, "_inkling_recent_prefix", None)
+        for checkpoint in (recent, cache):
+            if checkpoint is None or not checkpoint.matches(prompt_tokens, identity):
+                continue
+            resident = getattr(self._session, "committed_sequence_tokens", None)
+            if (cache.prefix_tokens == INKLING_AUTO_PREFIX_TOKENS and resident
+                    and len(prompt_tokens) > len(resident) > checkpoint.prefix_tokens
+                    and prompt_tokens[:len(resident)] == resident):
+                return self._prepare_memory_for_prompt(prompt_tokens)
             self._clear_target_memory()
-            if cache.restore(self.lib.lib, self._session.ctx_tgt, prompt_tokens, identity):
-                self._session.committed_sequence_tokens = list(prompt_tokens[:cache.prefix_tokens])
-                self._session.cached_prompt_tokens = list(prompt_tokens[:cache.prefix_tokens])
+            if checkpoint.restore(self.lib.lib, self._session.ctx_tgt, prompt_tokens, identity):
+                prefix = prompt_tokens[:checkpoint.prefix_tokens]
+                self._session.committed_sequence_tokens = prefix
+                self._session.cached_prompt_tokens = list(prefix)
                 return self._prepare_memory_for_prompt(prompt_tokens)
             self._clear_target_memory()
         return self._prepare_memory_for_prompt(prompt_tokens)

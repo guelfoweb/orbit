@@ -91,6 +91,10 @@ class NativeAutoToolsTests(unittest.TestCase):
             function = original["function"]
             self.assertEqual(tools[function["name"]]["properties"].keys(),
                              function["parameters"]["properties"].keys())
+            for name, field in function["parameters"]["properties"].items():
+                advertised = tools[function["name"]]["properties"][name]
+                for bound in ("minimum", "maximum"):
+                    self.assertEqual(advertised.get(bound), field.get(bound))
 
     def test_structured_native_call_uses_existing_tool_loop(self):
         backend = FakeBackend(_result(finish="tool_calls", calls=[_call()]))
@@ -140,8 +144,25 @@ class NativeAutoToolsTests(unittest.TestCase):
         self.assertIn("Cedar-4207", result.content)
         self.assertEqual(execute.call_count, 2)
         self.assertEqual([step.phase for step in steps[:2]], ["native_auto", "native_auto_after_tool"])
+        self.assertEqual(backend.requests[0][1], backend.requests[1][1])
         self.assertEqual(next(message["content"] for message in backend.requests[1][0]
                               if message["role"] == "tool"), "note.txt")
+
+    def test_analysis_advertisement_does_not_grant_followup_dispatch(self):
+        responses = iter((
+            _result(finish="tool_calls", calls=[_call()]),
+            _result(finish="tool_calls", calls=[_call(native_auto.ANALYSIS_TOOL, '{"path":"note.txt"}')]),
+        ))
+        backend = FakeBackend(_result())
+        backend.chat = lambda _messages, **_kwargs: next(responses, _result("Found note.txt."))
+        runtime = ChatRuntime(backend)
+        with TemporaryDirectory() as tmp, patch("orbit.runtime.tool_backends.execute_tool", return_value=
+            ToolResult("list_directory", "note.txt"),
+        ) as execute:
+            result = runtime.ask_auto("List files here.", workdir=Path(tmp), temperature=0, max_tokens=2048)
+        self.assertIn("note.txt", result.content)
+        execute.assert_called_once()
+        self.assertIsNone(runtime.last_analysis_request)
 
     def test_native_text_is_not_coerced_into_an_executable_call(self):
         text = '<|tool_call>call:list_directory{}<tool_call|>'
