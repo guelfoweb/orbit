@@ -2,9 +2,11 @@
 #include "orbit-reasoning-control.h"
 #include "json.h"
 #include "llama.h"
+#include "ggml-backend.h"
 
 #include "nlohmann/json.hpp"
 
+#include <algorithm>
 #include <cstddef>
 #include <cmath>
 #include <cctype>
@@ -66,6 +68,81 @@ json parsed_message_json(const common_chat_msg & message) {
         });
     }
     return result;
+}
+
+// The CPU scheduler pauses before any consumer of a requested activation.
+struct orbit_direction {
+    bool attention;
+    size_t width;
+    size_t layers;
+    float scale;
+    std::vector<float> values;
+    std::vector<size_t> seen;
+    const char * error = nullptr;
+};
+
+bool direction_eval(ggml_tensor * tensor, bool ask, void * data) {
+    auto & direction = *static_cast<orbit_direction *>(data);
+    const char * name = ggml_get_name(tensor);
+    const char * prefix = direction.attention ? "attn_out-" : "ffn_out-";
+    constexpr char renamed[] = "ffn_inp-";
+    // Inkling renames the attention output as the FFN input at the first
+    // layer of each six-layer block, where there is no intervening residual add.
+    const bool block_start = direction.attention && std::strncmp(name, renamed, sizeof(renamed) - 1) == 0;
+    const size_t prefix_size = block_start ? sizeof(renamed) - 1 : std::strlen(prefix);
+    if (!block_start && std::strncmp(name, prefix, prefix_size) != 0) {
+        return false;
+    }
+    size_t layer = 0;
+    const char * digit = name + prefix_size;
+    if (*digit < '0' || *digit > '9') {
+        return false;
+    }
+    do {
+        layer = 10*layer + (*digit++ - '0');
+    } while (layer < direction.layers && *digit >= '0' && *digit <= '9');
+    if (*digit != '\0' || layer >= direction.layers ||
+            (direction.attention && block_start != (layer % 6 == 0))) {
+        return false;
+    }
+    if (ask) {
+        return true;
+    }
+
+    const size_t rows = static_cast<size_t>(tensor->ne[1]);
+    if (tensor->type != GGML_TYPE_F32 || tensor->op != GGML_OP_SCALE ||
+            tensor->ne[0] != static_cast<int64_t>(direction.width) ||
+            rows == 0 || tensor->ne[2] != 1 || tensor->ne[3] != 1 ||
+            !ggml_is_contiguous(tensor) || !tensor->data || !tensor->buffer ||
+            !ggml_backend_buffer_is_host(tensor->buffer)) {
+        direction.error = "unexpected CPU activation tensor";
+        return true;
+    }
+
+    direction.seen[layer] += rows;
+    float * const output = ggml_get_data_f32(tensor);
+    float * const unit = direction.values.data() + layer*direction.width;
+    if (direction.scale == 0.0f) {
+        std::memcpy(unit, output + (rows - 1)*direction.width, direction.width*sizeof(float));
+        return true;
+    }
+
+    for (size_t row = 0; row < rows; ++row) {
+        float * const y = output + row*direction.width;
+        double dot = 0.0;
+        for (size_t i = 0; i < direction.width; ++i) {
+            dot += static_cast<double>(unit[i])*y[i];
+        }
+        const float weight = static_cast<float>(direction.scale*dot);
+        if (!std::isfinite(weight)) {
+            direction.error = "non-finite activation projection";
+            return true;
+        }
+        for (size_t i = 0; i < direction.width; ++i) {
+            y[i] -= weight*unit[i];
+        }
+    }
+    return true;
 }
 
 }  // namespace
@@ -302,6 +379,78 @@ ORBIT_EXPORT int orbit_chat_bridge_parse(
         last_error = exc.what();
         return -1;
     }
+}
+
+ORBIT_EXPORT void * orbit_direction_create(
+        const llama_model * model, const char * component, const float * values, size_t count, size_t bank_width, float scale) {
+    try {
+        if (!model || !component ||
+                (std::strcmp(component, "ffn_out") != 0 && std::strcmp(component, "attn_out") != 0) ||
+                !std::isfinite(scale) || std::abs(scale) > 2.0f || (scale == 0.0f) != (values == nullptr)) {
+            return nullptr;
+        }
+        const size_t width = llama_model_n_embd(model);
+        const size_t layers = llama_model_n_layer(model);
+        if (width == 0 || layers == 0 || width > 8192 || layers > 256 ||
+                (values && (bank_width != width || count != layers*width)) || (!values && count != 0)) {
+            return nullptr;
+        }
+        auto direction = std::make_unique<orbit_direction>();
+        direction->attention = std::strcmp(component, "attn_out") == 0;
+        direction->width = width;
+        direction->layers = layers;
+        direction->scale = scale;
+        direction->seen.resize(layers);
+        direction->values.resize(layers*width);
+        if (values) {
+            std::memcpy(direction->values.data(), values, count*sizeof(float));
+        }
+        return direction.release();
+    } catch (const std::exception &) {
+        return nullptr;
+    }
+}
+
+ORBIT_EXPORT ggml_backend_sched_eval_callback orbit_direction_callback() {
+    return direction_eval;
+}
+
+ORBIT_EXPORT void orbit_direction_free(void * state) {
+    delete static_cast<orbit_direction *>(state);
+}
+
+ORBIT_EXPORT void orbit_direction_begin(void * state) {
+    auto & direction = *static_cast<orbit_direction *>(state);
+    std::fill(direction.seen.begin(), direction.seen.end(), 0);
+    direction.error = nullptr;
+}
+
+ORBIT_EXPORT const char * orbit_direction_check(void * state, size_t tokens) {
+    const auto & direction = *static_cast<const orbit_direction *>(state);
+    if (direction.error) {
+        return direction.error;
+    }
+    for (size_t seen : direction.seen) {
+        if (seen != tokens) {
+            return "missing or duplicated CPU activation rows";
+        }
+    }
+    return nullptr;
+}
+
+ORBIT_EXPORT size_t orbit_direction_width(void * state) {
+    return static_cast<const orbit_direction *>(state)->width;
+}
+
+ORBIT_EXPORT size_t orbit_direction_capture(void * state, float * output, size_t capacity) {
+    const auto & direction = *static_cast<const orbit_direction *>(state);
+    if (direction.scale != 0.0f) {
+        return 0;
+    }
+    if (output && capacity == direction.values.size()) {
+        std::memcpy(output, direction.values.data(), capacity*sizeof(float));
+    }
+    return direction.values.size();
 }
 
 }  // extern "C"

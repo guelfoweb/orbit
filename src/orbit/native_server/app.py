@@ -22,6 +22,7 @@ from orbit.final_prefix_config import resolve_final_prefix_reuse
 from orbit.native_llama.capabilities import safe_native_capability_manifest
 from orbit.native_llama.chat_template import render_gemma4_route_prompt_segments
 from orbit.native_llama.document_reasoning import VERSION as DOCUMENT_WORKFLOW_VERSION, supported as document_workflow_supported
+from orbit.native_llama.directional_steering import SteeringDirection, checked_scale
 from orbit.native_llama.client import (
     NativeClientConfig,
     NativeLlamaClient,
@@ -474,6 +475,7 @@ class OrbitNativeServer:
             "acceleration": dict(getattr(self.client, "_acceleration_status", {"requested": "cpu", "active": "cpu", "device": "CPU", "offloaded_layers": 0})),
             "reasoning_effort_levels": list(self.client.supported_reasoning_effort_levels()) if isinstance(self.client, NativeLlamaClient) else [],
             "thinking_mode": "on" if self.client.config.thinking else "off",
+            "directional_steering": self.client.directional_steering_status() if isinstance(self.client, NativeLlamaClient) else None,
         }
 
     def count_text_tokens(self, text: str) -> dict[str, int]:
@@ -659,6 +661,7 @@ class OrbitNativeHandler(BaseHTTPRequestHandler):
                     "ubatch_size": runtime["ubatch_size"],
                     "parallel_slots": runtime["parallel_slots"],
                     "reasoning_effort_levels": runtime.get("reasoning_effort_levels", []),
+                    "directional_steering": runtime.get("directional_steering"),
                     "final_prefix_experiment_enabled": final_prefix["enabled"],
                     "final_prefix_experiment_initialized": final_prefix["initialized"],
                     "final_prefix_experiment_prefix_tokens": final_prefix["prefix_tokens"],
@@ -1336,6 +1339,16 @@ def run_server(argv: list[str] | None = None, *, research_admission=None) -> int
         # profile cache. Handled before the real selection so the download path
         # in `_select_startup_model` can never run for a preview.
         return _show_profile(args)
+    try:
+        direction_path = getattr(args, "dir_steering_file", None)
+        direction_scale = getattr(args, "dir_steering_scale", None)
+        if direction_path is None and direction_scale is not None:
+            raise ValueError("--dir-steering-scale requires --dir-steering-file")
+        direction = SteeringDirection.read(direction_path) if direction_path else None
+        direction_scale = checked_scale(direction_scale if direction_scale is not None else (1.0 if direction else 0.0))
+    except (OSError, ValueError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
     selected_interactively = False
     if _interactive_model_selection_requested(args):
         try:
@@ -1436,6 +1449,8 @@ def run_server(argv: list[str] | None = None, *, research_admission=None) -> int
                 ornith_analysis_prefix_reuse_config_error=ornith_analysis_prefix_config.validation_error,
                 moe_expert_usage_enabled=args.moe_expert_usage,
                 low_memory=args.low_memory,
+                directional_steering=direction,
+                directional_steering_scale=direction_scale,
                 use_extra_bufts=cpu_repack,
                 load_mode=qualified.load_mode if qualified is not None else None,
                 lazy_mode=qualified.lazy_mode if qualified is not None else None,
@@ -1456,7 +1471,9 @@ def run_server(argv: list[str] | None = None, *, research_admission=None) -> int
         # prefill on the next -- the exact warm/cold mismatch the CHAT cache
         # work turned up. `calibrate_threads` never raises; it returns None and
         # the pre-load resolution stands.
-        if not resolution.calibrated and (args.threads is None or args.threads_batch is None):
+        # Steering reuses the resolved CPU profile without publishing its
+        # callback-affected measurements to the ordinary calibration cache.
+        if not direction_scale and not resolution.calibrated and (args.threads is None or args.threads_batch is None):
             # Progress is emitted from INSIDE the calibrator, which the resolver
             # invokes only when a real sweep is needed. A cached run reaches this
             # branch too (its thread fields are filled, so `measurable` is empty
@@ -1864,6 +1881,8 @@ def build_parser() -> argparse.ArgumentParser:
         help="Discard any cached auto-calibrated profile and measure this machine again.",
     )
     parser.add_argument("--think", choices=("off", "on"), default="off", help="Default thinking visibility for native server requests.")
+    parser.add_argument("--dir-steering-file", type=Path, help="Experimental IQ1_S CPU direction built by orbit build-direction.")
+    parser.add_argument("--dir-steering-scale", type=float, help="Projection scale in [-2, 2]. Negative amplifies, positive suppresses (default 1 with a file).")
     parser.add_argument("--repack", choices=("on", "off", "auto"), default="auto", help="CPU weight repacking (llama.cpp use_extra_bufts). 'on'/'off' force it; 'auto' (default) uses the qualified per-machine+model default, else the backend default.")
     parser.add_argument("--enable-mtp-probe", action="store_true", help="Backend-only MTP load/init probe. No generation.")
     parser.add_argument("--enable-mtp-dry-run", action="store_true", help="Backend-only MTP draft generation dry run. No accept loop or user output.")

@@ -65,8 +65,10 @@ async function refreshStatus() {
     els.conn.textContent = switching ? (disconnecting ? "Unloading model…":"Loading model…"):connected ? "Connected":data.model_unloaded ? "Disconnected":"Server offline";
     els.conn.className = `badge ${connected && !switching ? "on":"off"}`;
     const device = data.acceleration?.active === 'intel-gpu' ? 'Intel GPU' : data.acceleration?.active === 'cpu' ? 'CPU' : null;
-    els.model.textContent = (data.model || '') + (device ? ` · ${device}` : '');
-    els.model.title = data.acceleration?.device || '';
+    const direction = data.directional_steering;
+    const steering = direction ? `Steering ${direction.scale > 0 ? "+" : ""}${direction.scale}` : null;
+    els.model.textContent = [data.model, device, steering].filter(Boolean).join(" · ");
+    els.model.title = [data.acceleration?.device, direction ? `Directional steering (${direction.component})` : null].filter(Boolean).join(" · ");
 
     els.model.classList.toggle("hidden",!data.model);
     $("welcome-model").classList.toggle("hidden",connected);
