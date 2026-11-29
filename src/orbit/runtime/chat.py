@@ -996,6 +996,8 @@ class ChatRuntime:
                              after_tool=False):
         messages = with_chat_system_prompt(self.messages)
         messages[0]["content"] = native_auto.SYSTEM_PROMPT
+        if any(tool["function"]["name"] == "exec_shell_full_command" for tool in tools):
+            messages.insert(1, {"role": "system", "content": native_auto.FILE_ACCESS_PROMPT})
         native_auto.restore_latest_observation(messages, self.evidence_store)
         if after_tool:
             messages.append({"role": "system", "content": native_auto.FOLLOWUP_PROMPT})

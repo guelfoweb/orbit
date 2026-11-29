@@ -85,7 +85,11 @@ class NativeAutoToolsTests(unittest.TestCase):
         self.assertEqual(len(backend.requests), 1)
         self.assertEqual(steps[0].phase, "native_auto")
         self.assertEqual(runtime.messages[-1], {"role": "assistant", "content": result.content})
-        self.assertEqual([message["role"] for message in backend.requests[0][0]], ["system", "user"])
+        messages, _ = backend.requests[0]
+        self.assertEqual([message["role"] for message in messages], ["system", "system", "user"])
+        self.assertEqual(messages[0]["content"], native_auto.SYSTEM_PROMPT)
+        self.assertEqual(messages[1]["content"], native_auto.FILE_ACCESS_PROMPT)
+        self.assertNotIn(messages[1], runtime.messages)
         tools = {tool["function"]["name"]: tool["function"]["parameters"]
                  for tool in backend.requests[0][1]}
         for original in tool_definitions():
@@ -96,6 +100,14 @@ class NativeAutoToolsTests(unittest.TestCase):
                 advertised = tools[function["name"]]["properties"][name]
                 for bound in ("minimum", "maximum"):
                     self.assertEqual(advertised.get(bound), field.get(bound))
+
+    def test_native_auto_omits_file_access_guidance_when_shell_is_unavailable(self):
+        backend = FakeBackend(_result("A concise answer."))
+        runtime = ChatRuntime(backend)
+        runtime.ask_auto("Explain antipodes.", workdir=".", temperature=0, max_tokens=256,
+                         allowed_tool_names=("list_directory",))
+        messages, _ = backend.requests[0]
+        self.assertEqual([message["role"] for message in messages], ["system", "user"])
 
     def test_native_auto_adds_history_guidance_after_existing_conversation(self):
         backend = FakeBackend(_result("The length is three meters."))
@@ -159,6 +171,7 @@ class NativeAutoToolsTests(unittest.TestCase):
         self.assertEqual(execute.call_count, 2)
         self.assertEqual([step.phase for step in steps[:2]], ["native_auto", "native_auto_after_tool"])
         self.assertEqual(backend.requests[0][1], backend.requests[1][1])
+        self.assertEqual(backend.requests[0][0][:2], backend.requests[1][0][:2])
         self.assertEqual(next(message["content"] for message in backend.requests[1][0]
                               if message["role"] == "tool"), "note.txt")
 
