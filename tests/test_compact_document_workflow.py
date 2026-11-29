@@ -11,7 +11,7 @@ from orbit.backend import ChatResult
 from orbit.backend.base import StreamConsumerAbort
 from orbit.native_llama.document_reasoning import ReasoningFrame
 from orbit.runtime import ChatRuntime
-from orbit.runtime.document_workflow import ANSWER_PROMPT, FOLLOWUP_PROMPT, OBSERVATION_HEADER, PLAN_PROMPT
+from orbit.runtime.document_workflow import ANSWER_PROMPT, FOLLOWUP_PROMPT, OBSERVATION_HEADER, PLAN_PROMPT, select_document
 from orbit.runtime.messages import DEFAULT_SYSTEM_PROMPT
 from orbit.runtime import shell_guardrails
 
@@ -111,6 +111,25 @@ class CompactDocumentTests(unittest.TestCase):
                 backend = DocumentBackend([("A normal response.", "stop")], supported=supported)
                 self.ask(self.runtime(backend), f'Read "{relative}".', allowed_tool_names=allowed)
                 self.assertNotEqual(backend.calls[0][0][0]["content"], PLAN_PROMPT)
+
+    def test_relocated_document_never_falls_through_to_shell(self):
+        source = self.workdir / "report.pdf"
+        source.write_bytes(b"%PDF-1.7\n")
+        messages = [{"role": "user", "content": "Read report.pdf."}]
+        document = select_document(messages, None, 0, self.workdir)
+        proposal = '{"read":"report.pdf"}'
+        self.assertIsNotNone(document.admit(proposal, self.workdir))
+        outside = self.workdir.parent / "outside.pdf"
+        source.rename(outside)
+        source.symlink_to(outside)
+        self.assertIsNone(document.admit(proposal, self.workdir))
+        with shell_guardrails.compact_document_read_scope("cat ./report.pdf"), patch.object(
+            shell_guardrails, "_run_shell_command",
+        ) as shell:
+            self.assertIn("inside the workspace", shell_guardrails.execute_exec_shell_full_command(
+                {"command": "cat ./report.pdf"}, workdir=self.workdir,
+            ))
+            shell.assert_not_called()
 
 
 class DocumentReasoningFrameTests(unittest.TestCase):

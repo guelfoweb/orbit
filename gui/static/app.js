@@ -47,9 +47,10 @@ async function refreshStatus() {
     canDisconnect = Boolean(data.can_disconnect);
     remoteBusy = data.busy;
     currentModelId = data.model_id;
-    currentAccelerator = data.acceleration?.active || "cpu";
+    const activeDevice = data.acceleration?.active;
+    currentAccelerator = ["cpu", "intel-gpu"].includes(activeDevice) ? activeDevice : "";
     reasoningRequired=Boolean(data.reasoning_required);backendThinking=Boolean(data.settings.think);
-    const levels=Array.isArray(data.reasoning_effort_levels) ? data.reasoning_effort_levels : [];
+    const levels=Array.isArray(data.reasoning_effort_levels) ? data.reasoning_effort_levels.filter(value=>typeof value === "string") : [];
     effortSupported=levels.length>0;
     els.tools.querySelector('[value="script"]').disabled=!data.script_workspace_supported;
     const terminalOption=els.tools.querySelector('[value="terminal"]');
@@ -71,7 +72,7 @@ async function refreshStatus() {
     $("welcome-model").classList.toggle("hidden",connected);
     $("workspace").textContent = data.workdir || "Local workspace";
     $("workspace").title = data.workdir || "";
-    contextCapacity = data.context_length || 0;
+    contextCapacity = Number.isSafeInteger(data.context_length) && data.context_length > 0 ? data.context_length : 0;
     updateContext(data.context_used);
     const t = data.cumulative_tokens || {};
     els.tokens.textContent = t.prompt || t.completion ? `${(t.prompt || 0).toLocaleString()} in · ${(t.completion || 0).toLocaleString()} out · ${(t.cached || 0).toLocaleString()} cached`:"";
@@ -133,7 +134,7 @@ async function pushSettings(changes={}) {
   finally {settingsSaving=false;await refreshStatus();syncControls();}
 }
 function updateContext(used) {
-  if (typeof used !== "number" || !contextCapacity) {els.context.textContent="";els.compactWrap.classList.add("hidden");return;}
+  if (!Number.isSafeInteger(used) || used < 0 || !contextCapacity) {els.context.textContent="";els.compactWrap.classList.add("hidden");return;}
   const pct = Math.min(100,Math.round(used/contextCapacity*100));
   els.context.innerHTML = `<span>Context ${used.toLocaleString()} / ${contextCapacity.toLocaleString()}</span><span class="ctx-bar"><span class="ctx-fill ${pct>90?"danger":pct>75?"warn":""}" style="width:${pct}%"></span></span>`;
   els.compactWrap.classList.toggle("hidden",used === 0);

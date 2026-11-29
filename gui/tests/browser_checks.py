@@ -65,7 +65,24 @@ async def main(url):
         await file_button.click()
         assert await page.evaluate("navigator.clipboard.readText()") == path
         assert await page.locator(".msg.user").inner_text() == "Summarize the report.\nQuarterly-review.docx"
+        await page.close()
+
+        page = await browser.new_page()
+        await page.route("**/api/status", lambda route: route.fulfill(json={
+            "connected": True, "busy": False, "model": "Test model", "model_id": "test",
+            "acceleration": {"active": "unexpected device"}, "context_length": "<em>unknown</em>",
+            "context_used": 128, "settings": {"tools": "on", "think": False}, "cumulative_tokens": {},
+        }))
+        await page.route("**/api/models", lambda route: route.fulfill(json={
+            "can_switch": True, "models": [{"model_id": "test", "model": "Test model",
+                                            "available": True, "verified": True, "backend_ready": True}],
+        }))
+        await page.goto(url, wait_until="domcontentloaded")
+        await page.get_by_text("Connected", exact=True).wait_for()
+        assert await page.locator("#status-context").inner_text() == ""
+        await page.get_by_role("button", name="Models", exact=True).click()
+        assert await page.locator(".model-select").get_attribute("data-active-device") == ""
         await browser.close()
-        print("Browser history ownership and copyable attachment paths passed")
+        print("Browser ownership, attachment paths and backend metadata controls passed")
 
 if __name__=='__main__':asyncio.run(main(sys.argv[1] if len(sys.argv)>1 else 'http://127.0.0.1:8770/'))

@@ -53,11 +53,13 @@ class DocumentRequest:
         return [{"role": "system", "content": FOLLOWUP_PROMPT}, user,
                 {"role": "system", "content": "Earlier document context (JSON data):\n" + data}]
 
-    def admit(self, text):
+    def admit(self, text, workdir):
         proposed = parse_tool_arguments(text, reject_duplicate_keys=True)
         if not isinstance(proposed, dict):
             return None
         path = str(self.path)
+        if _workspace_path(path, Path(workdir).resolve()) != self.path:
+            return None
         if proposed == {"read": path}:
             argv = ("cat",)
         elif set(proposed) == {"path", "edge", "lines"} and proposed["path"] == path:

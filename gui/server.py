@@ -746,9 +746,17 @@ class GuiState:
                 props = json.load(response)
         except (OSError, ValueError):
             pass
-        compatibility = props.get("model_compatibility", {})
-        if props.get("ctx_size"):
-            self.runtime.context_tokens = props["ctx_size"]
+        if not isinstance(props, dict):
+            props = {}
+        compatibility = props.get("model_compatibility")
+        if not isinstance(compatibility, dict):
+            compatibility = {}
+        context_length = props.get("ctx_size")
+        if type(context_length) is not int or context_length <= 0:
+            context_length = None
+        if context_length is not None:
+            self.runtime.context_tokens = context_length
+        model_path = props.get("model_path")
         used = self._context_cache[1]
         if self.busy.acquire(blocking=False):
             try:
@@ -760,10 +768,10 @@ class GuiState:
                 self.busy.release()
         return {
             "connected": bool(props),
-            "model": Path(props["model_path"]).name if props.get("model_path") else None,
+            "model": Path(model_path).name if isinstance(model_path, str) and model_path else None,
             "model_id": props.get("model_id"),
             "acceleration": props.get("acceleration"),
-            "context_length": props.get("ctx_size"),
+            "context_length": context_length,
             "context_used": used,
             "message_count": len(self.runtime.messages),
             "busy": self.busy.locked(),
@@ -925,11 +933,25 @@ class GuiState:
                     del self.answer_metrics[next(iter(self.answer_metrics))]
                 break
 
-    def session_load(self, file_name: str) -> dict[str, Any]:
+    def _listed_session_path(self, file_name: str) -> Path | None:
         root = self._sessions_root().resolve()
-        target = (root / file_name).resolve()
-        if not target.is_file() or target.parent != root or target.suffix != ".json":
+        target = root / file_name
+        if (Path(file_name).name != file_name or target.suffix != ".json"
+                or target.is_symlink() or not target.is_file()
+                or file_name not in {row["file"] for row in self.list_sessions()}):
+            return None
+        return target
+
+    def session_load(self, file_name: str) -> dict[str, Any]:
+        target = self._listed_session_path(file_name)
+        if target is None:
             return {"ok": False, "error": "invalid session file"}
+        try:
+            data = json.loads(target.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {"ok": False, "error": "invalid session file"}
+        if not isinstance(data, dict) or data.get("workdir") != str(self.workdir.resolve()):
+            return {"ok": False, "error": "session belongs to another workspace"}
         store = SessionStore(target)
         messages, warning = store.load_resumable()
         if warning is not None or messages is None:
@@ -940,11 +962,7 @@ class GuiState:
         self.session_store = store
         self.session_name = target.name
         self._load_answer_metrics()
-        try:
-            data = json.loads(target.read_text(encoding="utf-8"))
-            self.session_model = data.get("model") if isinstance(data, dict) else None
-        except (OSError, json.JSONDecodeError):
-            self.session_model = None
+        self.session_model = data.get("model")
         return {"ok": True, "session": self._session_payload(), "messages": _view_messages(messages, self.answer_metrics)}
 
     def session_new(self) -> dict[str, Any]:
@@ -989,11 +1007,8 @@ class GuiState:
     def session_delete(self, file_name: str) -> dict[str, Any]:
         # Admit only a listed conversation in this workspace. Unlink the leaf
         # itself, never a resolved symlink destination or retained evidence.
-        root = self._sessions_root().resolve()
-        target = root / file_name
-        if (Path(file_name).name != file_name or target.suffix != ".json"
-                or target.is_symlink() or not target.is_file()
-                or file_name not in {row["file"] for row in self.list_sessions()}):
+        target = self._listed_session_path(file_name)
+        if target is None:
             return {"ok": False, "error": "invalid session file"}
         current = self.session_store is not None and self.session_store.path.resolve() == target
         try:
@@ -1005,7 +1020,7 @@ class GuiState:
             self.session_store = None
             self.session_name = None
             self.session_model = None
-        metrics_root = root / ".gui-metrics"
+        metrics_root = target.parent / ".gui-metrics"
         try:
             if not metrics_root.is_symlink() and metrics_root.resolve() == metrics_root:
                 (metrics_root / file_name).unlink(missing_ok=True)

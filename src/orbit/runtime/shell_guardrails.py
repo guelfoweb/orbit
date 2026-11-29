@@ -357,6 +357,8 @@ def execute_exec_shell_full_command(arguments: dict[str, Any], *, workdir: Path,
     docx_result = _read_exact_docx_target(raw_command, workdir=workdir)
     if docx_result is not None:
         return _bounded_text(docx_result, output_size)
+    if raw_command == _COMPACT_DOCUMENT_COMMAND.get():
+        return "error: compact document read requires a supported file inside the workspace"
     exact_text_result = _read_exact_cat_target(raw_command, workdir=workdir)
     if exact_text_result is not None:
         return exact_text_result
@@ -422,6 +424,16 @@ def execute_exec_shell_full_command(arguments: dict[str, Any], *, workdir: Path,
 
 
 _SHELL_INTERRUPT: ContextVar[Callable[[], None] | None] = ContextVar("shell_interrupt", default=None)
+_COMPACT_DOCUMENT_COMMAND: ContextVar[str | None] = ContextVar("compact_document_command", default=None)
+
+
+@contextmanager
+def compact_document_read_scope(command: str):
+    token = _COMPACT_DOCUMENT_COMMAND.set(command)
+    try:
+        yield
+    finally:
+        _COMPACT_DOCUMENT_COMMAND.reset(token)
 
 
 @contextmanager

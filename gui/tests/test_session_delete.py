@@ -47,6 +47,25 @@ class DeleteSessionTests(unittest.TestCase):
             self.assertFalse(state.session_save()["ok"])
             self.assertFalse(active.exists());self.assertFalse(metrics.exists())
 
+    def test_load_cannot_open_or_reassign_another_workspace(self):
+        with tempfile.TemporaryDirectory() as root:
+            state = self.state(root)
+            active, _ = self.save(state, "local")
+            foreign = self.state(root)
+            foreign.workdir = Path(root) / "other"
+            outside, _ = self.save(foreign, "foreign")
+            alias = active.with_name(f"{active.stem}-alias.json")
+            alias.symlink_to(outside)
+            renamed = active.with_name(f"{active.stem}-copied.json")
+            contents = outside.read_bytes()
+            renamed.write_bytes(contents)
+            for name in (outside.name, alias.name, renamed.name):
+                with self.subTest(name=name):
+                    self.assertFalse(state.session_load(name)["ok"])
+                    self.assertEqual(state.session_store.path, active)
+            self.assertEqual(outside.read_bytes(), contents)
+            self.assertTrue(state.session_load(active.name)["ok"])
+
     def test_rejects_paths_other_workspace_symlinks_and_missing(self):
         with tempfile.TemporaryDirectory() as root:
             state=self.state(root);active,_=self.save(state,"keep")

@@ -563,16 +563,20 @@ class ChatRuntime:
                 max_tokens=max_tokens, on_progress=on_progress, on_model_step=on_model_step,
                 on_phase_start=on_phase_start, loop=1,
             )
-            call = document.admit(proposal.content) if proposal is not None else None
+            call = document.admit(proposal.content, workdir) if proposal is not None else None
             if call is not None:
+                from orbit.runtime.shell_guardrails import compact_document_read_scope
+
+                command = json.loads(call["function"]["arguments"])["command"]
                 self._compact_document_read = (document, call["id"])
                 try:
-                    bundle = self._run_tool_loop_for_request(
-                        temperature=temperature, max_tokens=max_tokens, workdir=workdir, max_loops=max_loops,
-                        on_final_delta=on_final_delta, on_progress=on_progress, on_tool_call=on_tool_call,
-                        on_tool_result=on_tool_result, on_model_step=on_model_step, on_phase_start=on_phase_start,
-                        tool_names=allowed_tool_names, initial_tool_calls=call, initial_finish_reason="stop",
-                    )
+                    with compact_document_read_scope(command):
+                        bundle = self._run_tool_loop_for_request(
+                            temperature=temperature, max_tokens=max_tokens, workdir=workdir, max_loops=max_loops,
+                            on_final_delta=on_final_delta, on_progress=on_progress, on_tool_call=on_tool_call,
+                            on_tool_result=on_tool_result, on_model_step=on_model_step, on_phase_start=on_phase_start,
+                            tool_names=allowed_tool_names, initial_tool_calls=call, initial_finish_reason="stop",
+                        )
                     return self._remember_visible_result_streamed(_visible_delta, _delta_sink, _tool_loop_result_value(bundle))
                 finally:
                     self._compact_document_read = None
