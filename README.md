@@ -184,8 +184,8 @@ the shared native server. It is off by default. Rebuild the mainline-support
 family after updating. Close any resident model before extracting a direction
 or starting a second local server.
 
-Put matching prompts in two text files, one prompt per non-empty line. Each
-pair should ask for the same content while varying the target characteristic,
+Put matching prompts in two UTF-8 files with one prompt per non-empty line. Each
+file accepts up to 256 prompts and 1 MiB. Each pair should ask for the same content while varying the target characteristic,
 for example a one-sentence explanation versus a detailed explanation.
 
 ```bash

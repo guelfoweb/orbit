@@ -21,6 +21,7 @@ _HEADER = struct.Struct("<8s32sBII")
 _MAGIC = b"ORBDIR1\0"
 _MAX_LAYERS = 256
 _MAX_WIDTH = 8192
+_MAX_PROMPT_FILE_BYTES = 1024 * 1024
 
 
 def checked_scale(value: float) -> float:
@@ -151,7 +152,11 @@ def build_bank(component: str, layers: int, width: int, difference: list[float])
 
 
 def _read_prompts(path: Path) -> list[str]:
-    prompts = [line.strip() for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    with path.open("rb") as stream:
+        data = stream.read(_MAX_PROMPT_FILE_BYTES + 1)
+    if len(data) > _MAX_PROMPT_FILE_BYTES:
+        raise ValueError("each prompt file must be at most 1 MiB")
+    prompts = [line.strip() for line in data.decode("utf-8").splitlines() if line.strip()]
     if not 1 <= len(prompts) <= 256:
         raise ValueError("provide between 1 and 256 non-empty prompts per file")
     return prompts

@@ -12,6 +12,7 @@ from orbit.native_llama.client import NativeClientConfig, NativeLlamaClient
 from orbit.native_llama.directional_steering import (
     MODEL_ID,
     SteeringDirection,
+    _read_prompts,
     build_bank,
     checked_scale,
     verify_model,
@@ -52,6 +53,16 @@ class DirectionalSteeringTests(unittest.TestCase):
     def test_rejects_degenerate_training_pairs(self):
         with self.assertRaises(ValueError):
             build_bank("ffn_out", 1, 2, [0.0, 0.0])
+
+    def test_prompt_files_are_bounded_before_decoding(self):
+        self.path.write_bytes(b"prompt\n" * 257)
+        with self.assertRaisesRegex(ValueError, "256"):
+            _read_prompts(self.path)
+        self.path.write_bytes(b"\xff" * (1024 * 1024 + 1))
+        with self.assertRaisesRegex(ValueError, "1 MiB"):
+            _read_prompts(self.path)
+        self.path.write_bytes("  Spiega la gravità.  \n\n".encode())
+        self.assertEqual(_read_prompts(self.path), ["Spiega la gravità."])
 
     def test_scale_is_validated_before_enablement(self):
         self.assertEqual(checked_scale(-0.5), -0.5)
