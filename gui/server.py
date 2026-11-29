@@ -771,6 +771,7 @@ class GuiState:
             "model": Path(model_path).name if isinstance(model_path, str) and model_path else None,
             "model_id": props.get("model_id"),
             "acceleration": props.get("acceleration"),
+            "directional_steering": props.get("directional_steering"),
             "context_length": context_length,
             "context_used": used,
             "message_count": len(self.runtime.messages),

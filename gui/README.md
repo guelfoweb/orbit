@@ -27,6 +27,18 @@ clients use `http://127.0.0.1:12120` by default. You can also start
 `orbit server` yourself and connect the GUI without `--manage-server`.
 An externally started server keeps ownership of its model.
 
+## Directional steering
+
+Start the [native server with a direction file](../README.md#directional-steering).
+Connect the GUI to that running server with
+
+```bash
+python3 -m gui.server --base-url http://127.0.0.1:12120 --workdir .
+```
+
+Open [Orbit](http://127.0.0.1:8770/). The model badge shows the live scale
+and its tooltip shows the activation component.
+
 ## Documents
 
 **All tools** is the default. Attach a PDF or DOCX up to 32 MiB, or name an

@@ -45,6 +45,7 @@ def build_parser() -> argparse.ArgumentParser:
             "  orbit download <repo-or-file.gguf>\n"
             "  orbit download --mmproj <repo>\n"
             "  orbit download --all [repo]\n"
+            "  orbit build-direction --help\n"
             "  orbit server [options]\n"
             "  orbit bench-core [options]\n"
             "  orbit release-confidence [options]\n"
@@ -67,6 +68,10 @@ def main(argv: list[str] | None = None) -> int:
         return native_download_main(argv)
     if argv and argv[0] == "config":
         return config_main(argv[1:])
+    if argv and argv[0] == "build-direction":
+        from orbit.native_llama.directional_steering import main as build_direction
+
+        return build_direction(argv[1:])
     if argv and argv[0] == "server":
         return run_server(argv[1:])
     if argv and argv[0] == "bench-core":

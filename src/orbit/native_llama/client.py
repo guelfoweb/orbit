@@ -6,7 +6,7 @@ import ctypes
 import hashlib
 import json
 from ctypes import POINTER, byref, c_char, c_float, cast, c_ubyte, create_string_buffer, c_void_p, sizeof
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 import os
 from pathlib import Path
 import threading
@@ -30,6 +30,14 @@ from .bindings import (
     LLAMA_LOAD_MODE_MMAP,
 )
 from .chat_bridge import chat_bridge_filename, validate_chat_bridge_artifact
+from .directional_steering import (
+    COMPONENTS as DIRECTIONAL_COMPONENTS,
+    MODEL_ID as DIRECTIONAL_MODEL_ID,
+    NativeDirectionalSteering,
+    SteeringDirection,
+    checked_scale,
+    verify_model as verify_directional_model,
+)
 from .finish_parameter_order import reorder_finish_parameters, exact_finish_arguments
 from .committed_identity import CommittedIdentity, AttributeBackedIdentity
 from .mtp_session_lifecycle import MtpSessionLifecycle
@@ -234,6 +242,9 @@ class NativeClientConfig:
     load_mode: int | None = None
     lazy_mode: int | None = None
     load_mtp: bool | None = None
+    directional_steering: SteeringDirection | None = field(default=None, repr=False)
+    directional_steering_scale: float = field(default=0.0, repr=False)
+    directional_steering_capture: str | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True)
@@ -340,6 +351,19 @@ class NativeLlamaClient:
                  *, research_admission: ResearchAdmission | None = None) -> None:
         self.paths = paths
         self.config = config or NativeClientConfig()
+        self._directional_steering: NativeDirectionalSteering | None = None
+        self._steering_scale = checked_scale(self.config.directional_steering_scale)
+        capture = self.config.directional_steering_capture
+        direction = self.config.directional_steering
+        if (self._steering_scale and direction is None
+                or capture is not None and (capture not in DIRECTIONAL_COMPONENTS or direction is not None)):
+            raise ValueError("invalid directional steering configuration")
+        if (direction is not None or capture is not None) and (
+            paths.model_id != DIRECTIONAL_MODEL_ID or paths.accelerator != "cpu"
+            or paths.abi_profile != "mainline-b12611" or self.config.gpu_layers
+            or research_admission is not None
+        ):
+            raise ValueError("directional steering requires the registered CPU Inkling 2 Mini UD-IQ1_S model")
         self._research_admission = research_admission
         self._research_attestation = None
         if research_admission is not None and (
@@ -570,6 +594,10 @@ class NativeLlamaClient:
         ctx, self._session.ctx_tgt = self._session.ctx_tgt, None
         if ctx:
             lib.llama_free(ctx)
+        steering = getattr(self, "_directional_steering", None)
+        if steering is not None:
+            steering.close()
+            self._directional_steering = None
         model, self._model = self._model, None
         if model:
             lib.llama_model_free(model)
@@ -626,6 +654,8 @@ class NativeLlamaClient:
         # to memory that no longer exists, possibly from a different model.
         self._invalidate_committed_sequence()
         lib = self.lib.lib
+        if self._steering_scale or self.config.directional_steering_capture:
+            verify_directional_model(self.paths.model)
         lib.ggml_backend_load_all()
         self.lib.configure_expert_usage(self.config.moe_expert_usage_enabled)
 
@@ -689,9 +719,14 @@ class NativeLlamaClient:
         ctx_params.abort_callback_data = None
         ctx_params.no_perf = False
 
-        self._session.ctx_tgt = lib.llama_init_from_model(self._model, ctx_params)
-        if not self._session.ctx_tgt:
-            raise RuntimeError("failed to create llama context")
+        try:
+            self._initialize_directional_steering(ctx_params)
+            self._session.ctx_tgt = lib.llama_init_from_model(self._model, ctx_params)
+            if not self._session.ctx_tgt:
+                raise RuntimeError("failed to create llama context")
+        except Exception:
+            self.close()
+            raise
 
         self._vocab = lib.llama_model_get_vocab(self._model)
         sampler_params = lib.llama_sampler_chain_default_params()
@@ -704,6 +739,67 @@ class NativeLlamaClient:
         self._initialize_mtp_accept_probe()
         self._initialize_mtp_decode_probe()
         self._initialize_persistent_mtp_session()
+
+    def _initialize_directional_steering(self, params) -> None:
+        capture = self.config.directional_steering_capture
+        direction = self.config.directional_steering
+        if capture is None and not self._steering_scale:
+            return
+        if self.model_profile.profile_id != INKLING2_IQ1S_PROFILE_ID or self.chat_bridge is None:
+            raise ValueError("directional steering requires the verified IQ1_S graph and native bridge")
+        component = capture if capture is not None else direction.component
+        self._directional_steering = NativeDirectionalSteering(
+            self.chat_bridge.lib, self._model, direction, component, self._steering_scale,
+        )
+        self._directional_steering.install(params)
+
+    def directional_steering_status(self) -> dict[str, object] | None:
+        if not getattr(self, "_steering_scale", 0.0) or self._directional_steering is None:
+            return None
+        direction = self.config.directional_steering
+        return {
+            "component": direction.component,
+            "scale": self._steering_scale,
+            "direction_sha256": direction.sha256,
+            "layers": direction.layers,
+            "width": direction.width,
+        }
+
+    def directional_steering_shape(self) -> tuple[int, int]:
+        if self._directional_steering is None or self.config.directional_steering_capture is None:
+            raise RuntimeError("the direction capture context is unavailable")
+        return self._directional_steering.shape()
+
+    def capture_directional_activations(self, prompt: str):
+        if self._directional_steering is None or self.config.directional_steering_capture is None:
+            raise RuntimeError("the direction capture context is unavailable")
+        tokens = self.tokenize(self.apply_chat_template([{"role": "user", "content": prompt}], thinking=False))
+        if not 0 < len(tokens) <= self.config.context_tokens:
+            raise ValueError("capture prompt exceeds the context budget")
+        self._clear_target_memory()
+        token_array = (llama_token * len(tokens))(*tokens)
+        processed = self._decode_prompt_range(
+            token_array, processed=0, end=len(tokens), step=self.config.ubatch_size, total=len(tokens),
+        )
+        if self.cancel_event.is_set() or processed != len(tokens):
+            raise RuntimeError("directional steering capture was cancelled")
+        return self._directional_steering.captured()
+
+    def _decode_target(self, batch, token_count: int) -> int:
+        steering = self._directional_steering
+        assert steering is not None
+        steering.begin()
+        result = self.lib.lib.llama_decode(self._session.ctx_tgt, batch)
+        if result == 0:
+            try:
+                steering.check(token_count)
+            except RuntimeError:
+                # Never publish logits or retain a checkpoint from a partially edited graph.
+                self._session.continuation_ready = False
+                self._invalidate_aligned_prefix("directional_steering_failed")
+                self._clear_target_memory()
+                raise
+        return result
 
     def _model_load_params(self, progress_cb):
         if self.config.low_memory:
@@ -3167,7 +3263,10 @@ class NativeLlamaClient:
             token_ptr = cast(byref(token_array, processed * sizeof(llama_token)), POINTER(llama_token))
             batch = lib.llama_batch_get_one(token_ptr, n)
             range_start = processed
-            decode_rc = lib.llama_decode(self._session.ctx_tgt, batch)
+            if getattr(self, "_directional_steering", None) is not None:
+                decode_rc = self._decode_target(batch, n)
+            else:
+                decode_rc = lib.llama_decode(self._session.ctx_tgt, batch)
             if kv_diag_enabled():
                 emit_decode_kv_state(
                     stage="prefill",
@@ -5008,7 +5107,10 @@ class NativeLlamaClient:
                 on_token(text)
             one_token = (llama_token * 1)(token)
             batch = lib.llama_batch_get_one(one_token, 1)
-            decode_rc = lib.llama_decode(self._session.ctx_tgt, batch)
+            if getattr(self, "_directional_steering", None) is not None:
+                decode_rc = self._decode_target(batch, 1)
+            else:
+                decode_rc = lib.llama_decode(self._session.ctx_tgt, batch)
             if kv_diag_enabled():
                 # Sampled after the call: on rc=1 llama.cpp restores the memory
                 # to its pre-call state, so this reads exactly the frontier that
@@ -5262,6 +5364,9 @@ class NativeLlamaClient:
             identity.update(strategy="aligned-prefill-1024-gpu-v1",
                             vulkan=self._gpu_prefix_backend_identity,
                             device=self._acceleration_status)
+        steering = self.directional_steering_status()
+        if steering is not None:
+            identity["directional_steering"] = steering
         return hash_text(json.dumps(identity, sort_keys=True))
 
     def _prepare_memory_with_aligned_prefix(self, prompt_tokens: list[int], identity: str) -> int:

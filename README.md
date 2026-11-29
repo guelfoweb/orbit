@@ -177,6 +177,44 @@ configuration passed five manually reviewed CHAT observations and the frozen
 intent and protocol handling, not generated-code correctness or ANALYSIS
 semantics. No general performance claim follows from these observations.
 
+### Directional steering
+
+Inkling 2 Mini UD-IQ1_S on CPU supports experimental directional steering in
+the shared native server. It is off by default. Rebuild the mainline-support
+family after updating. Close any resident model before extracting a direction
+or starting a second local server.
+
+Put matching prompts in two UTF-8 files with one prompt per non-empty line. Each
+file accepts up to 256 prompts and 1 MiB. Each pair should ask for the same content while varying the target characteristic,
+for example a one-sentence explanation versus a detailed explanation.
+
+```bash
+orbit build-direction --models-dir /srv/orbit-models \
+  --target-prompts concise.txt --contrast-prompts detailed.txt --out style.direction
+orbit server --model-id inkling2-mini-ud-iq1-s --models-dir /srv/orbit-models \
+  --repack off --dir-steering-file style.direction --dir-steering-scale -0.5
+```
+
+Orbit collects the last prompt token's activation at each of IQ1_S's 48
+executed layer slots, including separate slots for repeated passes. It
+normalizes the summed paired differences and saves a model-bound bank of
+48 × 2,304 floats. Extraction defaults to feed-forward outputs. Pass
+`--component attn_out` to build a separate direction for attention outputs.
+The running server uses the component stored in its direction file.
+
+At each selected output, Orbit computes `y - scale * d * dot(d, y)`. A
+negative scale amplifies the target direction and a positive scale suppresses
+it. A scale of zero uses ordinary inference. Start with a small magnitude
+and compare on prompts outside the extraction set. Length, accuracy and
+tool choice can change with the direction and scale.
+[DS4 directional steering](https://github.com/antirez/ds4/blob/main/dir-steering/README.md)
+
+The direction and scale are fixed for the life of the loaded context. To
+change either, start a new server. The backend verifies the exact GGUF,
+validates the bank and exposes the active component, scale and fingerprint
+in `/props`. The terminal and [GUI](gui/README.md#directional-steering) can
+connect to that same runtime.
+
 ## Chat and tools
 
 Ask a question or request a task, for example:
