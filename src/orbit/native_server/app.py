@@ -21,6 +21,7 @@ from orbit.backend.payloads import ARTIFACT_CONTENT_PROTOCOL_ID, ARTIFACT_CONTEN
 from orbit.final_prefix_config import resolve_final_prefix_reuse
 from orbit.native_llama.capabilities import safe_native_capability_manifest
 from orbit.native_llama.chat_template import render_gemma4_route_prompt_segments
+from orbit.native_llama.document_reasoning import VERSION as DOCUMENT_WORKFLOW_VERSION, supported as document_workflow_supported
 from orbit.native_llama.client import (
     NativeClientConfig,
     NativeLlamaClient,
@@ -626,6 +627,7 @@ class OrbitNativeHandler(BaseHTTPRequestHandler):
                     "mtp_failure_reason": session["mtp_failure_reason"],
                     "model_id": state.client.paths.model_id,
                     "backend": "orbit-native",
+                    "compact_document_workflow": DOCUMENT_WORKFLOW_VERSION if document_workflow_supported(state.client) else None,
                     "acceleration": runtime["acceleration"],
                     "orbit_build": PROCESS_BUILD_IDENTITY.to_dict(),
                     # This protocol version rejects unsupported required grammars.

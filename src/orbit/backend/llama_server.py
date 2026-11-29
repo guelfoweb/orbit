@@ -351,6 +351,11 @@ class LlamaServerBackend:
             and compatibility.get("separated_reasoning") is True
         )
 
+    def supports_compact_document_workflow(self) -> bool:
+        props = self._props_or_empty()
+        return (props.get("backend") == "orbit-native"
+                and props.get("compact_document_workflow") == "inkling-v1")
+
     def uses_native_separated_reasoning(self) -> bool:
         compatibility = self._props_or_empty().get("model_compatibility")
         if not isinstance(compatibility, dict) or compatibility.get("verified") is not True:

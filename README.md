@@ -1,8 +1,8 @@
 # Orbit
 
 Orbit is a Python local-AI runtime with CPU execution by default. It combines local
-chat, model-selected tools, file workflows and static artifact analysis in a
-terminal client. Linux x86_64 is the qualified platform.
+chat, model-selected tools, file workflows and static artifact analysis. The
+terminal and local web GUI share the runtime. Linux x86_64 is the qualified platform.
 
 The runtime manages tools, sessions, evidence, verification and bounded repair.
 The integrated llama.cpp backend handles tokenization, inference, streaming and
@@ -58,6 +58,14 @@ updating a checkout does not relabel an already-running server. Packages without
 Git metadata and older/external servers report an unknown commit. This is a
 revision diagnostic, not an integrity check of local edits or compatibility
 certification; it never restarts or disconnects a server.
+
+## Web GUI
+
+From an installed checkout, run `python3 -m gui.server` to connect to an existing
+Orbit server on port 12120. Add `--manage-server --start-unloaded` to load a
+model from the browser on [port 8770](http://127.0.0.1:8770/). The GUI defaults
+to **All tools**, which matches `orbit --tools on`. See the
+[GUI guide](gui/README.md) for startup and document follow-ups.
 
 ## Supported models and qualification
 

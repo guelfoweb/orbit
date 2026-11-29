@@ -1196,6 +1196,13 @@ class FinalFromToolEnvironment:
         compact_window: bool = False,
         workdir: Path | None = None,
     ) -> FinalAnswerResult:
+        if getattr(self.runtime, "_compact_document_read", None) is not None:
+            compact = self.runtime._answer_compact_document(
+                temperature=temperature, max_tokens=max_tokens, on_final_delta=on_final_delta,
+                on_progress=on_progress, on_model_step=on_model_step, on_phase_start=on_phase_start, loop=loop,
+            )
+            if compact is not None:
+                return FinalAnswerResult(result=compact, used_retry_or_repair_pass=False)
         evidence_kind, evidence_chars = self._latest_evidence_budget_metadata()
         targeted_prefix = self._targeted_search_prefix()
         complete_display_raw = self._complete_file_display_raw()

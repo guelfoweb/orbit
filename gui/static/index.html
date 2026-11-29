@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#172f2d">
+<title>Orbit · Workspace</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='18' fill='%23172f2d'/%3E%3Ccircle cx='32' cy='32' r='17' fill='none' stroke='%23d1e8cc' stroke-width='3'/%3E%3Ccircle cx='48' cy='22' r='6' fill='%23d1e8cc'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="/static/style.css?v=29">
+</head>
+<body>
+<svg class="icon-library" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+  <symbol id="i-orbit" viewBox="0 0 48 48"><circle cx="24" cy="24" r="14"/><ellipse cx="24" cy="24" rx="22" ry="8" transform="rotate(-35 24 24)"/><circle class="satellite" cx="36" cy="13" r="3.6"/></symbol>
+  <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+  <symbol id="i-chat" viewBox="0 0 24 24"><path d="M20 15a2 2 0 0 1-2 2H9l-5 3V6a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2zM8 9h8m-8 4h5"/></symbol>
+  <symbol id="i-box" viewBox="0 0 24 24"><path d="m12 3 8 4.5v9L12 21l-8-4.5v-9L12 3Zm0 9 8-4.5M4 7.5l8 4.5v9"/></symbol>
+  <symbol id="i-sliders" viewBox="0 0 24 24"><path d="M4 7h7m4 0h5M4 17h3m4 0h9M11 4v6M7 14v6"/></symbol>
+  <symbol id="i-clip" viewBox="0 0 24 24"><path d="m9 12 5.7-5.7a2.5 2.5 0 0 1 3.5 3.5L10 18a4 4 0 0 1-5.7-5.7L12 4.5"/></symbol>
+  <symbol id="i-globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><ellipse cx="12" cy="12" rx="4" ry="9"/><path d="M3 12h18"/></symbol>
+  <symbol id="i-code" viewBox="0 0 24 24"><path d="m8 6-6 6 6 6m8-12 6 6-6 6m-3-14-2 16"/></symbol>
+  <symbol id="i-arrow" viewBox="0 0 24 24"><path d="m5 12 7-7 7 7m-7-7v14"/></symbol>
+  <symbol id="i-power" viewBox="0 0 24 24"><path d="M12 3v8m4.5-5.2a7.5 7.5 0 1 1-9 0"/></symbol>
+  <symbol id="i-download" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M5 17v4h14v-4"/></symbol>
+</svg>
+<a class="skip-link" href="#prompt">Skip to message</a>
+<aside id="sidebar" aria-label="Main navigation">
+  <a id="brand" href="/" aria-label="Orbit home"><span class="brand-mark"><svg class="icon" aria-hidden="true"><use href="#i-orbit"/></svg></span>Orbit</a>
+  <nav aria-label="Workspace">
+    <button id="reset-btn" class="nav-btn nav-primary"><svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg>New chat</button>
+    <button id="sessions-btn" class="nav-btn"><svg class="icon" aria-hidden="true"><use href="#i-chat"/></svg>Conversations</button>
+    <button id="models-btn" class="nav-btn"><svg class="icon" aria-hidden="true"><use href="#i-box"/></svg>Models</button>
+  </nav>
+  <section id="recent" aria-label="Recent chats"><h2>Recent chats</h2><div id="recent-list"></div></section>
+  <div class="sidebar-bottom">
+    <button id="settings-btn" class="nav-btn"><svg class="icon" aria-hidden="true"><use href="#i-sliders"/></svg>Settings</button>
+    <div class="workspace-label">Workspace <div id="workspace" title="Working directory">Local workspace</div></div>
+  </div>
+</aside>
+<div id="workspace-shell">
+  <header id="topbar">
+    <h1 id="conversation-title">New chat</h1>
+    <div class="connection">
+      <button id="header-model" type="button" aria-label="Choose model"><span id="conn-badge" class="badge off" role="status">Connecting…</span><span id="model-badge" class="model hidden"></span></button>
+      <button id="disconnect-btn" class="icon-btn disconnect-btn" aria-label="Disconnect model" title="Unload the model and release its RAM" disabled><svg class="icon" aria-hidden="true"><use href="#i-power"/></svg></button>
+    </div>
+    <div id="inference-progress" class="inference-progress hidden" aria-label="Model progress">
+      <div id="prefill-progress-row" class="inference-progress-row hidden">
+        <div class="progress-heading"><label for="prefill-progress">Reading context</label><span id="prefill-progress-detail"></span></div>
+        <progress id="prefill-progress" max="100" value="0"></progress>
+      </div>
+      <div id="generation-progress-row" class="inference-progress-row hidden">
+        <div class="progress-heading"><label for="generation-progress">Generating</label><span id="generation-progress-detail"></span></div>
+        <progress id="generation-progress" max="100" value="0" aria-describedby="generation-progress-note"></progress>
+        <p id="generation-progress-note">The answer can finish before the token budget is full.</p>
+      </div>
+    </div>
+  </header>
+  <div id="notice" role="status" class="notice-banner hidden"></div>
+  <main id="transcript" aria-label="Conversation" tabindex="0">
+    <section id="empty-hint" class="empty">
+      <div class="welcome-mark" aria-hidden="true"><svg class="icon"><use href="#i-orbit"/></svg></div>
+      <h2>How can Orbit help?</h2>
+      <button id="welcome-model" class="load-model">Choose a model <span aria-hidden="true">↗</span></button>
+      <div class="suggestions">
+        <button id="research-action"><svg class="icon" aria-hidden="true"><use href="#i-globe"/></svg><span><strong>Research the web</strong><small>Ask for sources</small></span></button>
+        <button id="document-action"><svg class="icon" aria-hidden="true"><use href="#i-clip"/></svg><span><strong>Work with a file</strong><small>Attach a document</small></span></button>
+        <button data-prompt="Help me write a small script for "><svg class="icon" aria-hidden="true"><use href="#i-code"/></svg><span><strong>Draft a script</strong><small>Describe what it should do</small></span></button>
+      </div>
+    </section>
+  </main>
+  <footer id="composer">
+    <div class="composer-card">
+      <div id="attachments" class="attachments hidden" aria-label="Attached files"></div>
+      <input type="file" id="file-input" hidden multiple accept=".txt,.md,.csv,.json,.log,.pdf,.docx">
+      <label class="sr-only" for="prompt">Message Orbit</label>
+      <textarea id="prompt" rows="1" placeholder="Message Orbit…" autocomplete="off"></textarea>
+      <div class="composer-bottom">
+        <div id="controls">
+          <button id="attach-btn" class="icon-btn" aria-label="Attach files" title="Attach PDF or DOCX up to 32 MiB, or UTF-8 text up to 720 KiB"><svg class="icon" aria-hidden="true"><use href="#i-clip"/></svg></button>
+          <button id="web-btn" class="icon-btn" aria-label="Draft a web search" title="Draft a web search with sources"><svg class="icon" aria-hidden="true"><use href="#i-globe"/></svg></button>
+          <label class="toggle" title="Choose which tools Orbit sends to the model"><span>Tools</span><select id="tools-toggle" aria-label="Tools"><option value="off">Off</option><option value="on" selected>All tools</option><option value="terminal" disabled hidden>Terminal only</option><option value="script" disabled>Script workspace</option></select></label>
+          <label class="toggle" title="Request model reasoning"><span id="reasoning-toggle-label">Reasoning effort</span><select id="reasoning-effort" aria-label="Reasoning effort"><option value="none">None</option><option value="high">High</option></select></label>
+          <span id="reasoning-note" class="reasoning-note hidden">Always active</span>
+        </div>
+        <div class="send-controls"><button id="stop-btn" class="stop-btn hidden" aria-label="Stop response">■ Stop</button><button id="send-btn" aria-label="Send message" disabled><svg class="icon" aria-hidden="true"><use href="#i-arrow"/></svg></button></div>
+      </div>
+    </div>
+    <div id="statusline" role="status"><span id="status-phase">Waiting for Orbit</span><span id="status-progress"></span><span id="status-rate"></span><span id="status-context"></span><span id="status-tokens"></span><div id="compact-wrap" class="hidden"><button id="compact-btn" class="ghost" disabled aria-expanded="false" aria-controls="compact-menu">Compact</button><div id="compact-menu" class="compact-menu hidden"><button id="compact-tools">Tool results</button><button id="compact-memory">Conversation memory</button></div></div></div>
+  </footer>
+</div>
+<div id="panel-backdrop" class="hidden"></div>
+<aside id="side-panel" class="hidden" role="dialog" aria-modal="true" aria-label="Orbit panel" tabindex="-1"><div class="panel-top"><h2 id="panel-title">Orbit</h2><button id="panel-close" class="icon-btn" aria-label="Close panel">×</button></div><div id="panel-content"></div></aside>
+<script src="/static/markdown.js?v=22"></script>
+<script src="/static/app.js?v=30"></script>
+</body>
+</html>

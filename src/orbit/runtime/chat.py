@@ -7,7 +7,7 @@ import json
 import re
 
 from orbit.backend import ChatBackend, ChatResult
-from orbit.backend.base import Message, StreamConsumerAbort, StreamProgress
+from orbit.backend.base import Message, RecoverableBackendError, StreamConsumerAbort, StreamProgress
 from orbit.runtime.capabilities import LocalCapabilities, discover_local_capabilities
 from orbit.runtime.client_state import ClientState
 from orbit.runtime.command_evidence import AcquiredEvidence
@@ -19,6 +19,7 @@ from orbit.runtime.context_manager import (
     DEFAULT_NEXT_ACTION_RESERVE,
     plan_exact_context,
 )
+from orbit.runtime.document_workflow import DocumentRequest, NEED_MORE, SHELL, select_document
 from orbit.runtime.environments import (
     ContinueEnvironment,
     DocumentSearchEnvironment,
@@ -167,10 +168,12 @@ class ChatRuntime:
     local_capabilities: LocalCapabilities = field(default_factory=discover_local_capabilities)
     diagnostic_session_id: str = "default"
     evidence_store: EvidenceStore | None = None
+    evidence_root: Path | None = field(default=None, kw_only=True)
     user_turn_namespace: str | None = field(default=None, kw_only=True)
     user_turn_counter: int = 0
     current_user_turn_id: str | None = None
     current_turn_evidence_sequence_start: int = 0
+    _compact_document_read: tuple[DocumentRequest, str] | None = field(default=None, init=False, repr=False)
     completed_evidence_ids: set[str] = field(default_factory=set, repr=False)
     # Set when the route asked for artifact analysis. The caller owns the
     # transition: this runtime has no analysis session and must not start one,
@@ -319,7 +322,8 @@ class ChatRuntime:
 
         self.last_memory_refresh = None
         if self.evidence_store is None:
-            self.evidence_store = EvidenceStore.for_workdir(workdir)
+            options = {"root": self.evidence_root} if self.evidence_root is not None else {}
+            self.evidence_store = EvidenceStore.for_workdir(workdir, **options)
         self.messages.append({"role": "user", "content": prompt})
         call_id = f"slash_{turn_id}"
         tool_call = {
@@ -552,6 +556,26 @@ class ChatRuntime:
         )
         if document_search is not None:
             return self._remember_visible_result_streamed(_visible_delta, _delta_sink, document_search)
+        document = self._select_compact_document(workdir, allowed_tool_names)
+        if document is not None:
+            proposal = self._document_completion(
+                document.plan_messages(self.messages[-1]), phase="document_plan", temperature=temperature,
+                max_tokens=max_tokens, on_progress=on_progress, on_model_step=on_model_step,
+                on_phase_start=on_phase_start, loop=1,
+            )
+            call = document.admit(proposal.content) if proposal is not None else None
+            if call is not None:
+                self._compact_document_read = (document, call["id"])
+                try:
+                    bundle = self._run_tool_loop_for_request(
+                        temperature=temperature, max_tokens=max_tokens, workdir=workdir, max_loops=max_loops,
+                        on_final_delta=on_final_delta, on_progress=on_progress, on_tool_call=on_tool_call,
+                        on_tool_result=on_tool_result, on_model_step=on_model_step, on_phase_start=on_phase_start,
+                        tool_names=allowed_tool_names, initial_tool_calls=call, initial_finish_reason="stop",
+                    )
+                    return self._remember_visible_result_streamed(_visible_delta, _delta_sink, _tool_loop_result_value(bundle))
+                finally:
+                    self._compact_document_read = None
         self._stream_tool_thinking_plan(
             temperature=temperature,
             max_tokens=max_tokens,
@@ -929,6 +953,69 @@ class ChatRuntime:
         if rendered == result.content:
             return result
         return replace(result, content=rendered)
+
+    def _select_compact_document(self, workdir, allowed_tool_names):
+        if (self.thinking_mode or getattr(self.backend, "reasoning_effort", None) not in (None, "none")
+                or (allowed_tool_names is not None and SHELL not in allowed_tool_names)):
+            return None
+        store = self.evidence_store
+        sequence = self.current_turn_evidence_sequence_start
+        if store is None and len(self.messages) >= 5 and self.messages[-3].get("role") == "tool":
+            options = {"root": self.evidence_root} if self.evidence_root is not None else {}
+            store = EvidenceStore.for_workdir(Path(workdir), **options)
+            sequence = max((record.evidence_sequence for record in store.records.values()
+                            if type(record.evidence_sequence) is int), default=0)
+        request = select_document(self.messages, store, sequence, workdir)
+        supported = getattr(self.backend, "supports_compact_document_workflow", None)
+        if request is None or not callable(supported) or supported() is not True:
+            return None
+        self.evidence_store = store
+        self.current_turn_evidence_sequence_start = sequence
+        return request
+
+    def _document_completion(self, messages, *, phase, temperature, max_tokens, on_progress,
+                             on_model_step, on_phase_start, loop):
+        if on_phase_start:
+            on_phase_start(ModelPhaseStart("route" if phase == "document_plan" else "final_from_tool",
+                                           streamed=False, attempt=1, reason=phase))
+        effort = getattr(self.backend, "reasoning_effort", None)
+        try:
+            self.backend.reasoning_effort = "none"
+            with self._temporary_backend_thinking(False), model_call_context(phase=phase, tools_mode="off"):
+                if on_progress is None:
+                    result = self.backend.chat(messages, temperature=temperature, max_tokens=max_tokens)
+                else:
+                    result = self.backend.chat_stream(messages, temperature=temperature, max_tokens=max_tokens,
+                                                      on_delta=lambda _text: None, on_progress=on_progress)
+        except (ContextAdmissionError, RecoverableBackendError):
+            return None
+        finally:
+            self.backend.reasoning_effort = effort
+        if on_model_step:
+            on_model_step(ModelStepMetrics.from_result(loop=loop, result=result, phase=phase))
+        if result.finish_reason == "stop" and not result.tool_calls and result.content.strip():
+            return result
+        return None
+
+    def _answer_compact_document(self, *, temperature, max_tokens, on_final_delta, on_progress,
+                                 on_model_step, on_phase_start, loop):
+        if self._compact_document_read is None:
+            return None
+        document, call_id = self._compact_document_read
+        view = document.answer_messages(self.messages, self.evidence_store, self.current_turn_evidence_sequence_start,
+                                        self.current_user_turn_id, call_id)
+        if view is None:
+            return None
+        answer = self._document_completion(
+            view, phase="document_answer", temperature=temperature, max_tokens=max_tokens,
+            on_progress=on_progress, on_model_step=on_model_step, on_phase_start=on_phase_start, loop=loop,
+        )
+        if answer is None or NEED_MORE in answer.content:
+            return None
+        self.messages.append({"role": "assistant", "content": answer.content})
+        if on_final_delta is not None:
+            on_final_delta(answer.content)
+        return answer
 
     def _remember_visible_result_streamed(
         self,

@@ -1,0 +1,55 @@
+# Orbit GUI
+
+The browser and terminal use the same Orbit checkout, native server, tool
+executor and evidence store. The browser interface is in English. The model
+answers in the user's language.
+
+## Start
+
+Install Orbit in the current checkout following the [project README](../README.md#install-and-quick-start).
+For the registered Inkling 2 Mini UD-Q4_K_M profile, build its isolated family:
+
+```bash
+python3 scripts/build_native.py --family mainline-support --jobs 2
+orbit download unsloth/Inkling-2-Mini-GGUF
+```
+
+From the checkout with its virtual environment activated:
+
+```bash
+python3 -m gui.server --manage-server --start-unloaded --workdir .
+```
+
+Open [Orbit](http://127.0.0.1:8770/), then choose a model under **Models**.
+The GUI starts the same native server that the terminal uses. With that server
+running, start `orbit --tools on --workdir .` in a second terminal. Both
+clients use `http://127.0.0.1:12120` by default. You can also start
+`orbit server` yourself and connect the GUI without `--manage-server`.
+An externally started server keeps ownership of its model.
+
+## Documents
+
+**All tools** is the default. Attach a PDF or DOCX up to 32 MiB, or name an
+existing file relative to the workspace. Click an attachment name in the
+transcript to copy its path. In the terminal you can also use
+`/read "path to document.docx"` for a preview.
+
+The registered Inkling profile can use a compact read at minimum reasoning
+effort. It chooses the action, then Orbit validates the path and executes the
+read through the regular tool executor. In the same conversation you can ask
+about the document again without attaching it again. Orbit retains a bounded
+view of the dialogue and verifies a fresh read. Requests requiring other
+actions or a larger history use the standard tool workflow. The compact
+document stages use a separate smaller internal reasoning budget.
+
+## Local controls
+
+**Stop** cancels the current turn. **Disconnect** releases a GUI-owned model's
+memory. Saved conversations are accessible from **Conversations**.
+
+The GUI listens on loopback. It checks the HTTP host and requires the Orbit GUI
+header on API requests. With tools enabled, the selected model can request
+operations through the same workspace tools as the CLI.
+
+An existing sealed operator-owned snapshot can still be selected by its local
+deployment. A fresh checkout uses the checked-out runtime directly.

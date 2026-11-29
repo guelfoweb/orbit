@@ -33,8 +33,13 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - name: Compile Python sources
-        run: python -m compileall -q src/orbit scripts tests
+        run: python -m compileall -q src/orbit scripts tests gui
       - name: Source-fresh core tests and recorded-intent replay
         run: python scripts/check_core.py
+      - name: GUI and compact document regression tests
+        run: |
+          python -m unittest discover -s gui/tests
+          python -m unittest discover -s tests -p 'test_compact_document_workflow.py'
+          node gui/tests/test_markdown.js
       - name: Check changed-line whitespace
         run: git diff --check HEAD^ HEAD

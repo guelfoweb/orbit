@@ -2752,6 +2752,11 @@ class NativeLlamaClient:
         n_prompt = len(prompt_tokens)
         if not prompt_tokens:
             raise RuntimeError("failed to count prompt tokens")
+        reasoning_frame = None
+        if kv_diag_messages and sampler_override is None and current_reasoning_effort() == "none":
+            from .document_reasoning import budget_for_prompt
+
+            reasoning_frame = budget_for_prompt(self, kv_diag_messages, prompt_tokens)
 
         previous_prompt_tokens = list(self._session.cached_prompt_tokens)
         pf_start = lib.llama_time_us()
@@ -3031,6 +3036,7 @@ class NativeLlamaClient:
                 sampler_override=sampler_override,
                 utf8_errors=utf8_errors,
                 request_timing=request_timing,
+                **({"reasoning_frame": reasoning_frame} if reasoning_frame is not None else {}),
             )
         except Exception:
             # A generation that raised (the runtime aborting a route stream it
@@ -4895,6 +4901,7 @@ class NativeLlamaClient:
         sampler_override=None,
         utf8_errors: str = "replace",
         request_timing: _RequestTiming | None = None,
+        reasoning_frame=None,
     ) -> tuple[int, float, bool]:
         if not self._session.ctx_tgt or not self._session.sampler or not self._vocab:
             raise RuntimeError("native client not loaded")
@@ -4921,7 +4928,17 @@ class NativeLlamaClient:
             first_sample_before = None
             if generated == 0 and _mtp_trace_enabled():
                 first_sample_before = self._target_only_first_sample_metadata(path_name="target_only", generated_count=generated)
-            token = lib.llama_sampler_sample(sampler, self._session.ctx_tgt, -1)
+            forced = None
+            if reasoning_frame is not None:
+                forced = reasoning_frame.next_forced(
+                    utf8_pending=bool(decoder.getstate()[0]), remaining=max_tokens - generated,
+                )
+            if forced is None:
+                token = lib.llama_sampler_sample(sampler, self._session.ctx_tgt, -1)
+                if reasoning_frame is not None:
+                    reasoning_frame.observe(token)
+            else:
+                token = forced
             # This vendored llama_sampler_sample() accepts into its sampler chain.
             # Preserve the historical default-sampler call, but do not accept a
             # profile-local grammar twice.
