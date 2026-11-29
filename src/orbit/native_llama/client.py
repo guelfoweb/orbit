@@ -795,6 +795,7 @@ class NativeLlamaClient:
                 steering.check(token_count)
             except RuntimeError:
                 # Never publish logits or retain a checkpoint from a partially edited graph.
+                self._session.continuation_ready = False
                 self._invalidate_aligned_prefix("directional_steering_failed")
                 self._clear_target_memory()
                 raise

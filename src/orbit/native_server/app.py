@@ -1590,7 +1590,7 @@ def run_server(argv: list[str] | None = None, *, research_admission=None) -> int
             if prewarm_interrupted:
                 client.close()
                 return 130
-    except (FileNotFoundError, KeyError, RuntimeError) as exc:
+    except (FileNotFoundError, KeyError, RuntimeError, ValueError) as exc:
         print(_format_native_bootstrap_error(exc), file=sys.stderr)
         if _is_model_bootstrap_failure(exc) and not selected_interactively:
             _print_model_discovery(args, paths)

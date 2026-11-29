@@ -1,3 +1,5 @@
+from contextlib import redirect_stderr
+from io import StringIO
 import math
 from pathlib import Path
 import struct
@@ -14,7 +16,7 @@ from orbit.native_llama.directional_steering import (
     checked_scale,
     verify_model,
 )
-from orbit.native_server.app import build_parser
+from orbit.native_server.app import build_parser, run_server
 
 
 class DirectionalSteeringTests(unittest.TestCase):
@@ -82,10 +84,18 @@ class DirectionalSteeringTests(unittest.TestCase):
         self.assertEqual(args.dir_steering_file, self.path)
         self.assertEqual(args.dir_steering_scale, -0.5)
 
+    def test_server_reports_incompatible_direction_as_controlled_startup_error(self):
+        self.path.write_bytes(self.bank)
+        output = StringIO()
+        with patch("orbit.native_server.app.resolve_bootstrap_paths", side_effect=ValueError("incompatible direction")), redirect_stderr(output):
+            result = run_server(["--model-id", MODEL_ID, "--dir-steering-file", str(self.path)])
+        self.assertEqual(result, 1)
+        self.assertIn("incompatible direction", output.getvalue())
+
     def test_native_decode_checks_every_row_and_discards_invalid_state(self):
         client = NativeLlamaClient.__new__(NativeLlamaClient)
         client.lib = SimpleNamespace(lib=SimpleNamespace(llama_decode=Mock(return_value=0)))
-        client._session = SimpleNamespace(ctx_tgt=1)
+        client._session = SimpleNamespace(ctx_tgt=1, continuation_ready=True)
         directions = Mock()
         client._directional_steering = directions
         self.assertEqual(client._decode_target("batch", 10), 0)
@@ -98,6 +108,7 @@ class DirectionalSteeringTests(unittest.TestCase):
             client._decode_target("batch", 1)
         invalidate.assert_called_once_with("directional_steering_failed")
         clear.assert_called_once()
+        self.assertFalse(client._session.continuation_ready)
 
     def test_default_decode_has_no_directional_state(self):
         client = NativeLlamaClient.__new__(NativeLlamaClient)
