@@ -191,8 +191,9 @@ is changed by this budget fix. Diagnostic evidence is retained under
 
 ## Named reasoning effort
 
-The verified Inkling Q4 profile accepts named effort on ordinary native CHAT
-and exact token-count requests. The pinned model template maps these inputs:
+The verified Inkling UD-Q4_K_M, UD-IQ1_S and UD-IQ2_XXS profiles accept named
+effort on ordinary native CHAT and exact token-count requests. The pinned model
+template maps these inputs:
 
 | Effort | Template value |
 |---|---:|
@@ -225,19 +226,19 @@ publication requires both the verified profile and the actual upgraded bridge.
 The generic template capability probe need not enumerate every model-specific
 alias; the pinned template's own map remains authoritative.
 
-The local English GUI replaces the checkbox with all seven options on this
-profile, starts at None, and sends the exact named choice through the runtime
+The English GUI offers all seven options for these profiles, starts at None,
+and sends the exact named choice through the runtime
 backend, including token counting. Other profiles retain legacy Off/On choices.
 Settings are disabled while saving, stale status polls cannot overwrite an
 acknowledged choice, and a rejected change restores the last confirmed setting.
 None requests minimum reasoning; it cannot guarantee no internal reasoning.
 Budgets are unchanged, including the fixed required-reasoning reserve. A higher
 level is not a hard token quota or a new tool/ANALYSIS semantic qualification.
-The aligned checkpoint remains eligible only for None/legacy thinking off;
-higher named efforts invalidate that checkpoint pending separate qualification.
+The UD-Q4_K_M aligned checkpoint remains eligible only for None/legacy thinking
+off. Higher named efforts invalidate that checkpoint.
 
-Evidence: `workdir/diag/reasoning_effort_1/`. Native rendering verified all seven
-values; separate old/new processes retained identical None/High prompt bytes,
+The original UD-Q4_K_M evidence is in `workdir/diag/reasoning_effort_1/`.
+Native rendering verified all seven values. Separate old/new processes retained identical None/High prompt bytes,
 full-vocabulary prefill logits and 24-token generated sequences. Seven real
 GUI/native tools-off smokes completed with stop and the requested value attested
 at the native generation render. On one fixed math prompt, two cold observations

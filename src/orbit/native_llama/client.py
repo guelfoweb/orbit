@@ -44,7 +44,7 @@ from .multimodal import flatten_message_content, prepare_multimodal_messages
 from .artifact_capabilities import verified_artifact_supports
 from .rendered_prompt import RenderedChatPrompt, prompt_from_render
 from .model_profiles import (
-    INKLING2_PROFILE_ID,
+    INKLING2_PROFILE_IDS,
     ORNITH15_PROFILE_ID,
     PROFILE_METADATA_KEYS,
     QWEN36_PROFILE_ID,
@@ -5339,7 +5339,7 @@ class NativeLlamaClient:
         profile = getattr(self, "model_profile", None)
         bridge = getattr(self, "chat_bridge", None)
         if (getattr(profile, "verified", False)
-                and getattr(profile, "profile_id", None) == INKLING2_PROFILE_ID
+                and getattr(profile, "profile_id", None) in INKLING2_PROFILE_IDS
                 and getattr(bridge, "supports_reasoning_effort", False) is True):
             return REASONING_EFFORT_LEVELS
         return ()

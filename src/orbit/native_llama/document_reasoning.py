@@ -3,7 +3,7 @@
 from orbit.reasoning import current_reasoning_effort
 from orbit.runtime.document_workflow import ANSWER_PROMPT, FOLLOWUP_PROMPT, OBSERVATION_HEADER, PLAN_PROMPT
 
-from .model_profiles import INKLING2_PROFILE_ID
+from .model_profiles import INKLING2_PROFILE_IDS
 
 
 VERSION = "inkling-v1"
@@ -14,7 +14,7 @@ _MARKERS = ("<|message_model|>", "<|content_thinking|>", "<|end_message|>", "<|c
 def supported(client):
     profile = getattr(client, "model_profile", None)
     return (getattr(profile, "verified", None) is True
-            and getattr(profile, "profile_id", None) == INKLING2_PROFILE_ID
+            and getattr(profile, "profile_id", None) in INKLING2_PROFILE_IDS
             and "none" in client.supported_reasoning_effort_levels())
 
 

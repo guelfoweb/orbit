@@ -9,8 +9,16 @@ from .model_contract import ReasoningBehavior, TEXT_CAPABILITIES, reasoning_enab
 
 
 INKLING2_PROFILE_ID = "orbit-inkling2-mini-native-v1"
+INKLING2_IQ1S_PROFILE_ID = "orbit-inkling2-mini-iq1s-native-v1"
+INKLING2_IQ2_PROFILE_ID = "orbit-inkling2-mini-iq2xxs-native-v1"
+_INKLING2_QUANTIZATIONS = MappingProxyType({
+    "15": (INKLING2_PROFILE_ID, "UD-Q4_K_M"),
+    "24": (INKLING2_IQ1S_PROFILE_ID, "UD-IQ1_S"),
+    "19": (INKLING2_IQ2_PROFILE_ID, "UD-IQ2_XXS"),
+})
+INKLING2_PROFILE_IDS = frozenset(profile_id for profile_id, _ in _INKLING2_QUANTIZATIONS.values())
 INKLING2_TEMPLATE_SHA256 = '53a9035f3255945704b5857657cfb00c1165090c0641c4f782a0cbf268cc16dc'
-INKLING2_METADATA = MappingProxyType({'general.name': 'Inkling-2-Mini', 'general.architecture': 'inkling2_loop', 'general.file_type': '15', 'general.quantization_version': '2', 'tokenizer.ggml.model': 'gpt2', 'tokenizer.ggml.pre': 'inkling2', 'tokenizer.ggml.eos_token_id': '200006', 'tokenizer.ggml.eot_token_id': '200006', 'tokenizer.ggml.add_bos_token': 'false', 'tokenizer.ggml.add_eos_token': 'false', 'inkling2_loop.block_count': '24', 'inkling2_loop.loop.count': '3', 'inkling2_loop.loop.start': '6', 'inkling2_loop.loop.end': '18', 'inkling2_loop.expert_count': '128', 'inkling2_loop.expert_used_count': '8'})
+INKLING2_METADATA = MappingProxyType({'general.name': 'Inkling-2-Mini', 'general.architecture': 'inkling2_loop', 'general.quantization_version': '2', 'tokenizer.ggml.model': 'gpt2', 'tokenizer.ggml.pre': 'inkling2', 'tokenizer.ggml.eos_token_id': '200006', 'tokenizer.ggml.eot_token_id': '200006', 'tokenizer.ggml.add_bos_token': 'false', 'tokenizer.ggml.add_eos_token': 'false', 'inkling2_loop.block_count': '24', 'inkling2_loop.loop.count': '3', 'inkling2_loop.loop.start': '6', 'inkling2_loop.loop.end': '18', 'inkling2_loop.expert_count': '128', 'inkling2_loop.expert_used_count': '8'})
 
 GEMMA4_PROFILE_ID = "orbit-gemma4-native-v1"
 GEMMA4_VERIFIED_MODEL_NAME = "gemma-4-26B-A4B-it"
@@ -230,7 +238,8 @@ class VerifiedNativeModelIdentity:
 
 
 VERIFIED_NATIVE_MODEL_IDENTITIES = (
-    VerifiedNativeModelIdentity(INKLING2_PROFILE_ID, "Inkling-2-Mini", "inkling2_loop", native_family="mainline-support"),
+    *(VerifiedNativeModelIdentity(profile_id, "Inkling-2-Mini", "inkling2_loop", native_family="mainline-support")
+      for profile_id, _ in _INKLING2_QUANTIZATIONS.values()),
     VerifiedNativeModelIdentity(GEMMA4_PROFILE_ID, GEMMA4_VERIFIED_MODEL_NAME, "gemma4"),
     VerifiedNativeModelIdentity(QWEN36_PROFILE_ID, QWEN36_VERIFIED_MODEL_NAME, "qwen35moe"),
     VerifiedNativeModelIdentity(
@@ -275,17 +284,19 @@ def detect_native_model_profile(metadata: Mapping[str, str], template: str) -> N
     file_type = metadata.get("general.file_type", "").strip()
     template_hash = hashlib.sha256(template.encode("utf-8")).hexdigest()
 
-    if (all(metadata.get(key, "").strip() == expected for key, expected in INKLING2_METADATA.items())
-            and template_hash == INKLING2_TEMPLATE_SHA256):
+    if (file_type in _INKLING2_QUANTIZATIONS
+            and template_hash == INKLING2_TEMPLATE_SHA256
+            and all(metadata.get(key, "").strip() == expected for key, expected in INKLING2_METADATA.items())):
+        profile_id, quantization = _INKLING2_QUANTIZATIONS[file_type]
         return NativeModelProfile(
-            profile_id=INKLING2_PROFILE_ID, family="inkling2", model_name=model_name,
+            profile_id=profile_id, family="inkling2", model_name=model_name,
             architecture=architecture, renderer="llama.cpp-jinja",
             reasoning_protocol="inkling2-content-thinking", tool_call_protocol="inkling2-native",
             history_serialization="preserve", verified=True, failure_reason=None,
             template_source="gguf-embedded-official", template_sha256=template_hash,
             thinking_supported=True, reasoning_behavior=ReasoningBehavior.ALWAYS,
             separated_reasoning=True, mtp_supported=False, gemma_prefix_reuse_supported=False,
-            verified_quantization="UD-Q4_K_M",
+            verified_quantization=quantization,
             supported_capabilities=frozenset({"chat", "tools"}),
         )
 

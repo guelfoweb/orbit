@@ -65,6 +65,8 @@ class NativeModelRegistryTests(unittest.TestCase):
                 ("Qwen3-Coder 30B-A3B", "orbit-qwen3-coder-native-v1"),
                 ("Qwen 3.8 Flash Next", "orbit-qwen38-flash-next-native-v1"),
                 ("Inkling 2 Mini UD-Q4_K_M", "orbit-inkling2-mini-native-v1"),
+                ("Inkling 2 Mini UD-IQ1_S", "orbit-inkling2-mini-iq1s-native-v1"),
+                ("Inkling 2 Mini UD-IQ2_XXS", "orbit-inkling2-mini-iq2xxs-native-v1"),
             ],
         )
         self.assertEqual(
@@ -102,6 +104,10 @@ class NativeModelRegistryTests(unittest.TestCase):
                 ),
                 ("orbit-inkling2-mini-native-v1", "unsloth/Inkling-2-Mini-GGUF",
                  "Inkling-2-Mini-UD-Q4_K_M.gguf"),
+                ("orbit-inkling2-mini-iq1s-native-v1", "unsloth/Inkling-2-Mini-GGUF",
+                 "Inkling-2-Mini-UD-IQ1_S.gguf"),
+                ("orbit-inkling2-mini-iq2xxs-native-v1", "unsloth/Inkling-2-Mini-GGUF",
+                 "Inkling-2-Mini-UD-IQ2_XXS.gguf"),
             ],
         )
 

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+from pathlib import Path
 from types import SimpleNamespace
 import unittest
 from unittest import mock
@@ -8,12 +9,17 @@ from unittest import mock
 from orbit.native_llama.capabilities import LlamaCppBuildInfo, safe_native_capability_manifest
 from orbit.native_llama.model_profiles import (
     GEMMA4_PROFILE_ID,
+    INKLING2_IQ1S_PROFILE_ID,
+    INKLING2_IQ2_PROFILE_ID,
+    INKLING2_METADATA,
+    INKLING2_PROFILE_ID,
     QWEN36_PROFILE_ID,
     QWEN3_CODER_PROFILE_ID,
     QWEN38_PROFILE_ID,
     NativeModelProfile,
     detect_native_model_profile,
     supports_low_memory_mode,
+    verified_native_model_identity,
 )
 from orbit.runtime.messages import FINAL_FROM_TOOL_SYSTEM_PROMPT
 
@@ -53,6 +59,34 @@ QWEN38_METADATA = {
     "qwen35.context_length": "262144",
     "qwen35.block_count": "65",
 }
+
+
+class Inkling2ProfileTests(unittest.TestCase):
+    def test_exact_template_and_metadata_identify_each_quantization(self):
+        template_path = Path(__file__).with_name("fixtures") / "inkling2_mini_chat_template.jinja"
+        template = template_path.read_text(encoding="utf-8")
+        for file_type, profile_id, quantization in (
+            ("15", INKLING2_PROFILE_ID, "UD-Q4_K_M"),
+            ("24", INKLING2_IQ1S_PROFILE_ID, "UD-IQ1_S"),
+            ("19", INKLING2_IQ2_PROFILE_ID, "UD-IQ2_XXS"),
+        ):
+            with self.subTest(quantization=quantization):
+                metadata = {**INKLING2_METADATA, "general.file_type": file_type}
+                profile = detect_native_model_profile(metadata, template)
+                self.assertTrue(profile.verified)
+                self.assertEqual(profile.profile_id, profile_id)
+                self.assertEqual(profile.verified_quantization, quantization)
+                self.assertFalse(profile.mtp_supported)
+                self.assertEqual(verified_native_model_identity(profile_id).native_family, "mainline-support")
+                self.assertFalse(detect_native_model_profile(metadata, template + " ").verified)
+                self.assertFalse(detect_native_model_profile(
+                    {**metadata, "inkling2_loop.expert_used_count": "7"}, template,
+                ).verified)
+
+        for file_type in ("", "23", "25"):
+            with self.subTest(unknown_file_type=file_type):
+                metadata = {**INKLING2_METADATA, "general.file_type": file_type}
+                self.assertFalse(detect_native_model_profile(metadata, template).verified)
 
 
 class Qwen38ProfileTests(unittest.TestCase):
