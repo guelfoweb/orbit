@@ -914,6 +914,35 @@ class HybridToolExecutorTests(unittest.TestCase):
         self.assertIn("chunk_index: 0", execution.result.content)
         self.assertIn("total_chunks:", execution.result.content)
 
+    def test_pdf_chunk_reads_reuse_the_first_extraction(self) -> None:
+        from orbit.runtime.file_tools import read_pdf
+
+        sample_text = "\n".join(f"Line {index:03d}" for index in range(800))
+        with tempfile.TemporaryDirectory() as tmp:
+            workdir = Path(tmp)
+            target = workdir / "sample.pdf"
+            target.write_bytes(b"%PDF-1.4\n")
+            alias = workdir / "alias.pdf"
+            alias.symlink_to(target.name)
+            executor = HybridToolExecutor(
+                backend=FakeServerTools(),
+                workdir=workdir,
+                allowed_tool_names=("exec_shell_full_command",),
+            )
+            with patch("orbit.runtime.file_tools.extract_pdf_text", return_value=(sample_text, "pdftotext")) as extract:
+                with patch("orbit.runtime.shell_guardrails.extract_pdf_text", extract):
+                    for args in ({}, {"chunk_index": 1, "chunk_chars": 3000}):
+                        with self.subTest(args=args):
+                            extract.reset_mock()
+                            self.assertIn("chunk_index:", read_pdf(target.name, arguments=args, workdir=workdir))
+                            extract.assert_called_once_with(target)
+                    extract.reset_mock()
+                    execution = executor.execute(
+                        "exec_shell_full_command", {"command": "cat alias.pdf"}, chunk_budget={},
+                    )
+                    self.assertIn("chunk_index: 0", execution.result.content)
+                    extract.assert_called_once_with(target)
+
     def test_exec_shell_full_pdf_head_and_tail_return_different_slices(self) -> None:
         sample_text = "\n".join(f"Line {index:03d}" for index in range(1, 41))
         with tempfile.TemporaryDirectory() as tmp:

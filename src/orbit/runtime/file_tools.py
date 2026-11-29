@@ -116,16 +116,14 @@ def read_pdf(path: Any, *, arguments: dict[str, Any], workdir: Path) -> str:
     target, text, extractor = validation
 
     if "chunk_index" in arguments:
-        return read_pdf_chunk(
-            path,
-            chunk_index=arguments.get("chunk_index"),
-            chunk_chars=arguments.get("chunk_chars", PDF_CHUNK_CHARS),
-            workdir=workdir,
-        )
+        chunk_index = arguments.get("chunk_index")
+        chunk_chars = arguments.get("chunk_chars", PDF_CHUNK_CHARS)
+        error = _pdf_chunk_error(chunk_index, chunk_chars)
+        if error:
+            return error
+        return _format_pdf_chunk(target, text, extractor, chunk_index=chunk_index, chunk_chars=chunk_chars)
 
-    if len(text) <= MAX_READ_CHARS:
-        return format_pdf_result(target, text, extractor=extractor)
-    return read_large_pdf_excerpt(path, chunk_chars=PDF_CHUNK_CHARS, workdir=workdir)
+    return format_pdf_read_result(target, text, extractor=extractor)
 
 
 def read_chunk(path: Any, *, chunk_index: Any, chunk_chars: Any, workdir: Path) -> str:
@@ -179,17 +177,29 @@ def read_large_file_excerpt(path: Any, *, chunk_chars: int, workdir: Path) -> st
 
 
 def read_pdf_chunk(path: Any, *, chunk_index: Any, chunk_chars: Any, workdir: Path) -> str:
+    error = _pdf_chunk_error(chunk_index, chunk_chars)
+    if error:
+        return error
+    validation = load_pdf_text(path, workdir=workdir)
+    if isinstance(validation, str):
+        return validation
+    return _format_pdf_chunk(*validation, chunk_index=chunk_index, chunk_chars=chunk_chars)
+
+
+def _pdf_chunk_error(chunk_index: Any, chunk_chars: Any) -> str | None:
     if not isinstance(chunk_index, int) or chunk_index < 0:
         return "error: chunk_index must be a non-negative integer"
     if not isinstance(chunk_chars, int) or chunk_chars <= 0:
         return "error: chunk_chars must be a positive integer"
     if chunk_chars > MAX_CHUNK_CHARS:
         return f"error: chunk_chars too large: {chunk_chars}, max {MAX_CHUNK_CHARS}"
+    return None
 
-    validation = load_pdf_text(path, workdir=workdir)
-    if isinstance(validation, str):
-        return validation
-    target, text, extractor = validation
+
+def _format_pdf_chunk(
+    target: Path, text: str, extractor: str, *, chunk_index: int, chunk_chars: int,
+    large_file_excerpt: bool = False,
+) -> str:
     total_chunks = max(1, (len(text) + chunk_chars - 1) // chunk_chars)
     if chunk_index >= total_chunks:
         return f"error: chunk_index out of range: {chunk_index}, total_chunks {total_chunks}"
@@ -199,29 +209,10 @@ def read_pdf_chunk(path: Any, *, chunk_index: Any, chunk_chars: Any, workdir: Pa
         target,
         text[start:end],
         extractor=extractor,
+        large_file_excerpt=large_file_excerpt,
         chunk_index=chunk_index,
         total_chunks=total_chunks,
         chars_start=start,
-        chars_end=end,
-        total_length=len(text),
-    )
-
-
-def read_large_pdf_excerpt(path: Any, *, chunk_chars: int, workdir: Path) -> str:
-    validation = load_pdf_text(path, workdir=workdir)
-    if isinstance(validation, str):
-        return validation
-    target, text, extractor = validation
-    end = min(chunk_chars, len(text))
-    total_chunks = max(1, (len(text) + chunk_chars - 1) // chunk_chars)
-    return format_pdf_result(
-        target,
-        text[:end],
-        extractor=extractor,
-        large_file_excerpt=True,
-        chunk_index=0,
-        total_chunks=total_chunks,
-        chars_start=0,
         chars_end=end,
         total_length=len(text),
     )
@@ -397,6 +388,13 @@ def extract_pdf_text(target: Path) -> tuple[str, str]:
     if completed.returncode == 0:
         return _clean_pdf_strings_output(completed.stdout), "strings"
     return "", "strings"
+
+
+def format_pdf_read_result(target: Path, text: str, *, extractor: str) -> str:
+    if len(text) <= MAX_READ_CHARS:
+        return format_pdf_result(target, text, extractor=extractor)
+    return _format_pdf_chunk(target, text, extractor, chunk_index=0,
+                             chunk_chars=PDF_CHUNK_CHARS, large_file_excerpt=True)
 
 
 def format_pdf_result(
