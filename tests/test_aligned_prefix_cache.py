@@ -46,16 +46,16 @@ class AlignedPrefixCacheTests(unittest.TestCase):
         client._session.prompt_cache_mode = "tools:thinking=off"
         del client._aligned_prefix_cache
         messages = [{"role": "system", "content": SYSTEM_PROMPT}, {"role": "user", "content": "Hello."}]
-        self.assertTrue(client._inkling_auto_prefix_eligible(False, messages))
-        self.assertFalse(client._inkling_auto_prefix_eligible(True, messages))
-        self.assertFalse(client._inkling_auto_prefix_eligible(False, messages[1:]))
+        self.assertTrue(client._inkling_auto_prefill_eligible(False, messages))
+        self.assertFalse(client._inkling_auto_prefill_eligible(True, messages))
+        self.assertFalse(client._inkling_auto_prefill_eligible(False, messages[1:]))
         cache = client._aligned_prefix_store()
         self.assertEqual(cache.prefix_tokens, 768)
         self.assertTrue(cache.capture(self.lib, 1, self.tokens[:768], "identity"))
         self.assertTrue(cache.matches(self.prompt, "identity"))
         self.assertFalse(cache.matches(self.tokens[:767] + [0, 1024], "identity"))
         client._session.prompt_cache_mode = "chat:thinking=off"
-        self.assertFalse(client._inkling_auto_prefix_eligible(False, messages))
+        self.assertFalse(client._inkling_auto_prefill_eligible(False, messages))
 
     def test_short_inputs_changed_tokens_and_identity_never_reach_native_restore(self):
         self.capture()
@@ -188,6 +188,18 @@ class AlignedPrefixCacheTests(unittest.TestCase):
         self.assertIsNone(self.cache.snapshot)
         self.assertNotIn('aligned_prefix_reuse',c._complete_prompt_standard.call_args.kwargs)
 
+    def test_iq1_prefill_step_remains_available_when_cache_is_disabled(self):
+        client = self.lifecycle_client()
+        client.model_profile.profile_id = INKLING2_IQ1S_PROFILE_ID
+        client.paths = SimpleNamespace(accelerator="cpu")
+        client._session.prompt_cache_mode = "tools:thinking=off"
+        client._complete_prompt_standard = Mock(return_value=NativeTimings(10, 0, 0, 10, 1, 0))
+        messages = [{"role": "system", "content": SYSTEM_PROMPT}]
+        with patch.dict('os.environ', {'ORBIT_ALIGNED_PREFIX_REUSE': '0'}):
+            client.complete_prompt('prompt', max_tokens=1, kv_diag_messages=messages, allow_mtp_experimental=False)
+        self.assertTrue(client._complete_prompt_standard.call_args.kwargs['inkling_auto_prefill'])
+        self.assertNotIn('aligned_prefix_reuse', client._complete_prompt_standard.call_args.kwargs)
+
     def standard_client(self):
         c=self.lifecycle_client();c._session.sampler=1;c._vocab=1
         c._session.session_id='session';c._session.committed_sequence_tokens=None
@@ -248,6 +260,22 @@ class AlignedPrefixCacheTests(unittest.TestCase):
         c.reset_session_state()
         self.assertIsNone(c._aligned_prefix_store().snapshot)
         self.assertIsNone(c._inkling_recent_prefix.snapshot)
+
+    def test_iq1_uses_physical_ubatch_boundaries_for_cold_and_warm_prefill(self):
+        client, ranges = self.standard_client()
+        client.model_profile.profile_id = INKLING2_IQ1S_PROFILE_ID
+        del client._aligned_prefix_cache
+        client.tokenize.return_value = list(range(1063))
+        first = client._complete_prompt_standard('prompt', max_tokens=0, aligned_prefix_reuse=True,
+                                                 inkling_auto_prefill=True)
+        self.assertEqual(first.reused_prompt_tokens, 0)
+        self.assertEqual(ranges, [(0, 768, 128), (768, 1024, 128), (1024, 1063, 128)])
+        ranges.clear()
+        client.tokenize.return_value.extend(range(1063, 1094))
+        second = client._complete_prompt_standard('prompt', max_tokens=0, aligned_prefix_reuse=True,
+                                                  inkling_auto_prefill=True)
+        self.assertEqual((second.reused_prompt_tokens, second.evaluated_prompt_tokens), (1024, 70))
+        self.assertEqual(ranges, [(1024, 1094, 128)])
 
     def test_iq1_failed_recent_restore_clears_memory_before_shared_copy(self):
         c, _ = self.standard_client()

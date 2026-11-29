@@ -2458,9 +2458,9 @@ class NativeLlamaClient:
                         return mtp_result
             self._last_completion_used_mtp = False
             self._last_completion_generation_cap = max_tokens
-            aligned_reuse = self._aligned_prefix_eligible(thinking=thinking)
-            if sampler_override is None and self._inkling_auto_prefix_eligible(thinking, kv_diag_messages):
-                aligned_reuse = True
+            auto_prefill = sampler_override is None and self._inkling_auto_prefill_eligible(thinking, kv_diag_messages)
+            aligned_reuse = (self._aligned_prefix_eligible(thinking=thinking)
+                             or (auto_prefill and aligned_prefix_enabled()))
             if not aligned_reuse:
                 self._invalidate_aligned_prefix("ineligible")
             timings = self._complete_prompt_standard(
@@ -2484,6 +2484,7 @@ class NativeLlamaClient:
                 utf8_errors=utf8_errors,
                 request_timing=request_timing,
                 **({"aligned_prefix_reuse": True} if aligned_reuse else {}),
+                **({"inkling_auto_prefill": True} if auto_prefill else {}),
             )
             if timings.cancelled:
                 self._invalidate_aligned_prefix("cancelled")
@@ -2732,6 +2733,7 @@ class NativeLlamaClient:
         *,
         max_tokens: int = 16,
         aligned_prefix_reuse: bool = False,
+        inkling_auto_prefill: bool = False,
         route_anchor_segments: RoutePromptSegments | None = None,
         qwen_route_anchor_plan: _QwenRouteAnchorRuntimePlan | None = None,
         qwen36_shell_tool_anchor_plan: _Qwen36ShellToolAnchorRuntimePlan | None = None,
@@ -2833,7 +2835,8 @@ class NativeLlamaClient:
                 reused = self._prepare_memory_for_prompt(prompt_tokens)
                 processed_start = reused
         processed = 0
-        step = max(1, min(self.config.progress_step, self.config.batch_size))
+        progress_step = self.config.ubatch_size if inkling_auto_prefill else self.config.progress_step
+        step = max(1, min(progress_step, self.config.batch_size))
         processed = (
             processed_start
             if final_plan is not None
@@ -5226,14 +5229,14 @@ class NativeLlamaClient:
                 and getattr(self, "_persistent_mtp_runtime", None) is None
                 and self._session.prompt_cache_mode == "chat:thinking=off")
 
-    def _inkling_auto_prefix_eligible(self, thinking, messages) -> bool:
+    def _inkling_auto_prefill_eligible(self, thinking, messages) -> bool:
         profile = getattr(self, "model_profile", None)
         if (not getattr(profile, "verified", False) or profile.profile_id != INKLING2_IQ1S_PROFILE_ID
                 or thinking or not messages or self._session.prompt_cache_mode != "tools:thinking=off"
                 or getattr(getattr(self, "paths", None), "accelerator", None) != "cpu"
                 or current_reasoning_effort() not in (None, "none")
                 or self._session.mtp_enabled or getattr(self, "_persistent_mtp_runtime", None) is not None
-                or not aligned_prefix_enabled() or not aligned_prefix_config(self.config)):
+                or not aligned_prefix_config(self.config)):
             return False
         from orbit.runtime.native_auto import is_request
 
@@ -5254,7 +5257,7 @@ class NativeLlamaClient:
             "reset": self._reset_generation,
         }
         if self.model_profile.profile_id == INKLING2_IQ1S_PROFILE_ID:
-            identity["strategy"] = "inkling-auto-prefill-768-v1"
+            identity["strategy"] = "inkling-auto-prefill-768-ubatch-v2"
         if getattr(self.paths, "accelerator", "cpu") == "intel-gpu":
             identity.update(strategy="aligned-prefill-1024-gpu-v1",
                             vulkan=self._gpu_prefix_backend_identity,
