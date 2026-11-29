@@ -786,11 +786,11 @@ class NativeLlamaClient:
         return self._directional_steering.captured()
 
     def _decode_target(self, batch, token_count: int) -> int:
-        steering = getattr(self, "_directional_steering", None)
-        if steering is not None:
-            steering.begin()
+        steering = self._directional_steering
+        assert steering is not None
+        steering.begin()
         result = self.lib.lib.llama_decode(self._session.ctx_tgt, batch)
-        if steering is not None and result == 0:
+        if result == 0:
             try:
                 steering.check(token_count)
             except RuntimeError:
@@ -3263,7 +3263,10 @@ class NativeLlamaClient:
             token_ptr = cast(byref(token_array, processed * sizeof(llama_token)), POINTER(llama_token))
             batch = lib.llama_batch_get_one(token_ptr, n)
             range_start = processed
-            decode_rc = self._decode_target(batch, n)
+            if getattr(self, "_directional_steering", None) is not None:
+                decode_rc = self._decode_target(batch, n)
+            else:
+                decode_rc = lib.llama_decode(self._session.ctx_tgt, batch)
             if kv_diag_enabled():
                 emit_decode_kv_state(
                     stage="prefill",
@@ -5104,7 +5107,10 @@ class NativeLlamaClient:
                 on_token(text)
             one_token = (llama_token * 1)(token)
             batch = lib.llama_batch_get_one(one_token, 1)
-            decode_rc = self._decode_target(batch, 1)
+            if getattr(self, "_directional_steering", None) is not None:
+                decode_rc = self._decode_target(batch, 1)
+            else:
+                decode_rc = lib.llama_decode(self._session.ctx_tgt, batch)
             if kv_diag_enabled():
                 # Sampled after the call: on rc=1 llama.cpp restores the memory
                 # to its pre-call state, so this reads exactly the frontier that

@@ -120,10 +120,3 @@ class DirectionalSteeringTests(unittest.TestCase):
         invalidate.assert_called_once_with("directional_steering_failed")
         clear.assert_called_once()
         self.assertFalse(client._session.continuation_ready)
-
-    def test_default_decode_has_no_directional_state(self):
-        client = NativeLlamaClient.__new__(NativeLlamaClient)
-        client.lib = SimpleNamespace(lib=SimpleNamespace(llama_decode=Mock(return_value=0)))
-        client._session = SimpleNamespace(ctx_tgt=1)
-        self.assertEqual(client._decode_target("batch", 10), 0)
-        client.lib.lib.llama_decode.assert_called_once_with(1, "batch")
