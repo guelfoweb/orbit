@@ -47,6 +47,20 @@ class NativeModelDownloadTests(unittest.TestCase):
         self.assertEqual(qwen36.file, "Qwen3.6-35B-A3B-Q4_K_M.gguf")
         self.assertEqual(coder.file, "Qwen3-Coder-30B-A3B-Instruct-Q4_K_M.gguf")
 
+    def test_inkling_variants_use_explicit_pinned_downloads(self) -> None:
+        repo = "unsloth/Inkling-2-Mini-GGUF"
+        revision = "8078d149286eec7193795413b9e0643da6d11fa1"
+        self.assertEqual(parse_huggingface_spec(repo).file, "Inkling-2-Mini-UD-Q4_K_M.gguf")
+        for quantization in ("IQ1_S", "IQ2_XXS"):
+            with self.subTest(quantization=quantization):
+                name = f"Inkling-2-Mini-UD-{quantization}.gguf"
+                request = parse_huggingface_spec(f"{repo}/{name}")
+                self.assertEqual(request.file, name)
+                self.assertEqual(
+                    huggingface_resolve_url(request),
+                    f"https://huggingface.co/{repo}/resolve/{revision}/Mainline_Support/{name}_file",
+                )
+
     def test_parse_repo_with_mmproj_preference_uses_manifest_projector(self) -> None:
         request = parse_huggingface_spec("ggml-org/gemma-4-26B-A4B-it-GGUF", prefer="mmproj")
 

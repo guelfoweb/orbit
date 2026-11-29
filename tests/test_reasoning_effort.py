@@ -10,7 +10,12 @@ from orbit.native_server.protocol import parse_chat_request, parse_continue_requ
 from orbit.native_server.app import OrbitNativeServer
 from orbit.native_llama.client import NativeLlamaClient
 from orbit.native_llama.bindings import ChatBridgeLibrary
-from orbit.native_llama.model_profiles import INKLING2_PROFILE_ID
+from orbit.native_llama.document_reasoning import supported as supports_compact_documents
+from orbit.native_llama.model_profiles import (
+    INKLING2_IQ1S_PROFILE_ID,
+    INKLING2_IQ2_PROFILE_ID,
+    INKLING2_PROFILE_ID,
+)
 from tests.test_native_server_think import _FakeClient, _FakeCompletion
 from tests import test_aligned_prefix_cache as aligned_tests
 
@@ -103,6 +108,17 @@ class ReasoningEffortTests(unittest.TestCase):
             old=getattr(owner,key);setattr(owner,key,value)
             with self.assertRaises(ValueError):client.validate_reasoning_effort('none')
             client.validate_reasoning_effort(None);setattr(owner,key,old)
+
+    def test_light_inkling_profiles_enable_the_shared_document_workflow(self):
+        client = object.__new__(NativeLlamaClient)
+        client.chat_bridge = SimpleNamespace(supports_reasoning_effort=True)
+        for profile_id in (INKLING2_IQ1S_PROFILE_ID, INKLING2_IQ2_PROFILE_ID):
+            with self.subTest(profile_id=profile_id):
+                client.model_profile = SimpleNamespace(profile_id=profile_id, verified=True)
+                self.assertEqual(client.supported_reasoning_effort_levels(), REASONING_EFFORT_LEVELS)
+                self.assertTrue(supports_compact_documents(client))
+                client.model_profile.verified = False
+                self.assertFalse(supports_compact_documents(client))
 
     def test_http_props_publish_actual_supported_effort_levels(self):
         import threading

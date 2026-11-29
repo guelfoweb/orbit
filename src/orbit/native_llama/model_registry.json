@@ -100,6 +100,36 @@
         "revision": "800c946d7b9c830c86290df49afbbe91db8455f5",
         "cache_glob": "models--unsloth--Inkling-2-Mini-GGUF/snapshots/800c946d7b9c830c86290df49afbbe91db8455f5/Mainline_Support/Inkling-2-Mini-UD-Q4_K_M.gguf_file"
       }
+    },
+    {
+      "id": "inkling2-mini-ud-iq1-s",
+      "display_name": "Inkling 2 Mini UD-IQ1_S",
+      "profile_id": "orbit-inkling2-mini-iq1s-native-v1",
+      "backend": "native-llama",
+      "architecture": "inkling2_loop",
+      "native_family": "mainline-support",
+      "target": {
+        "repo": "unsloth/Inkling-2-Mini-GGUF",
+        "file": "Inkling-2-Mini-UD-IQ1_S.gguf",
+        "remote_file": "Mainline_Support/Inkling-2-Mini-UD-IQ1_S.gguf_file",
+        "revision": "8078d149286eec7193795413b9e0643da6d11fa1",
+        "cache_glob": "models--unsloth--Inkling-2-Mini-GGUF/snapshots/8078d149286eec7193795413b9e0643da6d11fa1/Mainline_Support/Inkling-2-Mini-UD-IQ1_S.gguf_file"
+      }
+    },
+    {
+      "id": "inkling2-mini-ud-iq2-xxs",
+      "display_name": "Inkling 2 Mini UD-IQ2_XXS",
+      "profile_id": "orbit-inkling2-mini-iq2xxs-native-v1",
+      "backend": "native-llama",
+      "architecture": "inkling2_loop",
+      "native_family": "mainline-support",
+      "target": {
+        "repo": "unsloth/Inkling-2-Mini-GGUF",
+        "file": "Inkling-2-Mini-UD-IQ2_XXS.gguf",
+        "remote_file": "Mainline_Support/Inkling-2-Mini-UD-IQ2_XXS.gguf_file",
+        "revision": "8078d149286eec7193795413b9e0643da6d11fa1",
+        "cache_glob": "models--unsloth--Inkling-2-Mini-GGUF/snapshots/8078d149286eec7193795413b9e0643da6d11fa1/Mainline_Support/Inkling-2-Mini-UD-IQ2_XXS.gguf_file"
+      }
     }
   ]
 }

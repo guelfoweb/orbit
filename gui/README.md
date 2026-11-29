@@ -7,11 +7,11 @@ answers in the user's language.
 ## Start
 
 Install Orbit in the current checkout following the [project README](../README.md#install-and-quick-start).
-For the registered Inkling 2 Mini UD-Q4_K_M profile, build its isolated family:
+For any registered Inkling 2 Mini variant, build its shared native family.
+Choose a [model download](../README.md#inkling-2-mini) if the model is missing:
 
 ```bash
 python3 scripts/build_native.py --family mainline-support --jobs 2
-orbit download unsloth/Inkling-2-Mini-GGUF
 ```
 
 From the checkout with its virtual environment activated:
@@ -34,9 +34,9 @@ existing file relative to the workspace. Click an attachment name in the
 transcript to copy its path. In the terminal you can also use
 `/read "path to document.docx"` for a preview.
 
-The registered Inkling profile can use a compact read at minimum reasoning
-effort. It chooses the action, then Orbit validates the path and executes the
-read through the regular tool executor. In the same conversation you can ask
+Inkling UD-Q4_K_M, UD-IQ1_S and UD-IQ2_XXS can use a compact read at minimum
+reasoning effort. The model chooses the action, then Orbit validates the path
+and executes the read through the regular tool executor. In the same conversation you can ask
 about the document again without attaching it again. Orbit retains a bounded
 view of the dialogue and verifies a fresh read. Requests requiring other
 actions or a larger history use the standard tool workflow. The compact
