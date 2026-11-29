@@ -98,7 +98,11 @@ TMPDIR=/tmp python3 scripts/orbit_qualify_tool_intent.py \
 The command starts no server and downloads no model. It verifies the exact
 profile, records `/props`, resets the qualification server before each case,
 uses greedy sampling and thinking off, and retains the production ROUTE/tool
-limits and existing retries. The harness ceiling is six model calls per case;
+limits and existing retries. If the verified backend advertises native AUTO,
+the observer records that production phase and its catalog. A terminal native
+AUTO content response may include fenced code. The legacy ROUTE parser does not
+apply to that response.
+The harness ceiling is six model calls per case;
 it creates no retry loop. Use a dedicated server: its session reset must not
 affect another client. Run the observer sequentially in its own process; its
 temporary executor substitution is not intended for concurrent application use.

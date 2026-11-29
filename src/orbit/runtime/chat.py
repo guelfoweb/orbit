@@ -999,6 +999,9 @@ class ChatRuntime:
         native_auto.restore_latest_observation(messages, self.evidence_store)
         if after_tool:
             messages.append({"role": "system", "content": native_auto.FOLLOWUP_PROMPT})
+        elif any(message.get("role") == "assistant" and message.get("content")
+                 for message in messages[:-1]):
+            messages.append({"role": "system", "content": native_auto.CONVERSATION_PROMPT})
         phase = "native_auto_after_tool" if after_tool else "native_auto"
         loop = 2 if after_tool else 1
         max_tokens = reasoning_decision_budget(resolve_max_tokens("chat", max_tokens), self.backend)

@@ -1174,14 +1174,18 @@ def run_tool_loop(
         auto_followup = offer_auto_followup and not has_pending_internal_request()
         offer_auto_followup = False
         if auto_followup:
-            followup_tools = native_auto.catalog(active_allowed_tool_names, include_analysis=False)
+            # Keep the rendered catalog stable across the observation. A new
+            # analysis handoff is still unavailable inside the active loop.
+            followup_tools = native_auto.catalog(active_allowed_tool_names)
 
             def native_followup():
                 result = runtime._request_native_auto(
                     followup_tools, temperature=temperature, max_tokens=max_tokens, on_progress=on_progress,
                     on_model_step=on_model_step, on_phase_start=on_phase_start, after_tool=True,
                 )
-                native_auto.admit(result, followup_tools)
+                _, analysis = native_auto.admit(result, followup_tools)
+                if analysis is not None:
+                    raise ToolCallParseError("Artifact analysis cannot begin after an AUTO tool observation.")
                 return result
 
         if on_phase_start and not auto_followup:
