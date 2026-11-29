@@ -12,7 +12,8 @@ from orbit.native_llama.aligned_prefix_cache import (
 )
 from orbit.native_llama.client import NativeLlamaClient,NativeClientConfig
 from orbit.native_llama.events import NativeTimings
-from orbit.native_llama.model_profiles import INKLING2_PROFILE_ID
+from orbit.native_llama.model_profiles import INKLING2_IQ1S_PROFILE_ID, INKLING2_PROFILE_ID
+from orbit.runtime.native_auto import SYSTEM_PROMPT
 from orbit.native_llama.cache_profile_policy import cache_policy_for_profile
 
 
@@ -37,6 +38,24 @@ class AlignedPrefixCacheTests(unittest.TestCase):
     def test_exact_prefix_and_full_identity_authorize_restore(self):
         self.assertTrue(self.capture());self.assertTrue(self.cache.restore(self.lib,1,self.prompt,'identity'))
         self.assertEqual(self.lib.restored,[b'KV42']);self.assertEqual(self.cache.restores,1)
+
+    def test_iq1_auto_checkpoint_has_its_own_boundary_and_mode(self):
+        client = self.client()
+        client.model_profile.profile_id = INKLING2_IQ1S_PROFILE_ID
+        client.paths = SimpleNamespace(accelerator="cpu")
+        client._session.prompt_cache_mode = "tools:thinking=off"
+        del client._aligned_prefix_cache
+        messages = [{"role": "system", "content": SYSTEM_PROMPT}, {"role": "user", "content": "Hello."}]
+        self.assertTrue(client._inkling_auto_prefix_eligible(False, messages))
+        self.assertFalse(client._inkling_auto_prefix_eligible(True, messages))
+        self.assertFalse(client._inkling_auto_prefix_eligible(False, messages[1:]))
+        cache = client._aligned_prefix_store()
+        self.assertEqual(cache.prefix_tokens, 768)
+        self.assertTrue(cache.capture(self.lib, 1, self.tokens[:768], "identity"))
+        self.assertTrue(cache.matches(self.prompt, "identity"))
+        self.assertFalse(cache.matches(self.tokens[:767] + [0, 1024], "identity"))
+        client._session.prompt_cache_mode = "chat:thinking=off"
+        self.assertFalse(client._inkling_auto_prefix_eligible(False, messages))
 
     def test_short_inputs_changed_tokens_and_identity_never_reach_native_restore(self):
         self.capture()

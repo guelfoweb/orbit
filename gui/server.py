@@ -91,8 +91,8 @@ if str(_SRC) not in sys.path:
     sys.path.insert(0, str(_SRC))
 
 from orbit.reasoning import parse_reasoning_effort  # noqa: E402
-from orbit.backend.base import StreamConsumerAbort  # noqa: E402
-from orbit.backend.llama_server import LlamaServerError, LlamaServerBackend  # noqa: E402
+from orbit.backend.base import RecoverableBackendError, StreamConsumerAbort  # noqa: E402
+from orbit.backend.llama_server import LlamaServerBackend  # noqa: E402
 from orbit.runtime import ChatRuntime  # noqa: E402
 from orbit.terminal.tool_mode import allowed_tool_names_for_spec  # noqa: E402
 from orbit.runtime.context_manager import ContextAdmissionError  # noqa: E402
@@ -1374,7 +1374,7 @@ def run_turn(state: GuiState, prompt: str, events: "queue.Queue[dict[str, Any] |
         state.runtime.restore_message_count(checkpoint)
         state._context_cache = (None, None)
         emit({"type": "aborted"})
-    except (ContextAdmissionError, LlamaServerError, TimeoutError) as exc:
+    except (ContextAdmissionError, RecoverableBackendError, TimeoutError) as exc:
         state.runtime.restore_message_count(checkpoint)
         state._context_cache = (None, None)
         emit({"type": "error", "message": str(exc)})

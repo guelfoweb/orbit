@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Callable
 
 from orbit.backend import ChatResult
-from orbit.backend.base import Message, StreamProgress
+from orbit.backend.base import Message, StreamProgress, ToolCallParseError
 from orbit.post_tool_final_reuse_config import resolve_post_tool_final_reuse
 from orbit.runtime.artifacts import (
     ARTIFACT_TOOL_NAME,
@@ -27,6 +27,7 @@ from orbit.runtime.messages import (
     with_chat_system_prompt,
     with_tool_call_system_prompt,
 )
+from orbit.runtime import native_auto
 from orbit.runtime.post_tool_final_reuse import evaluate_post_tool_final_reuse
 from orbit.runtime.shell_guardrails import (
     SHELL_FULL_COMPLETION_GUARD_PROMPT,
@@ -120,6 +121,7 @@ def run_tool_loop(
     tool_names: tuple[str, ...] | None,
     initial_tool_calls: list[dict[str, object]] | dict[str, object] | None = None,
     initial_finish_reason: str | None = None,
+    allow_native_auto_followup: bool = False,
     local_capabilities: LocalCapabilities | None = None,
     user_turn_id: str | None = None,
 ) -> ChatResult:
@@ -164,6 +166,7 @@ def run_tool_loop(
     artifact_finalization_required = False
     active_tools = tools
     active_allowed_tool_names = allowed_tool_names
+    offer_auto_followup = False
 
     # These local helpers still couple policy and runtime counters in one place.
     # The state objects only store turn-local facts; they do not decide tasks.
@@ -990,7 +993,15 @@ def run_tool_loop(
                     ),
                 )
                 runtime.messages.append(history_message)
-                if should_handoff_to_final_from_tool():
+                offer_auto_followup = (
+                    allow_native_auto_followup and canonical_gate_enabled and shell_full_enabled
+                    and post_tool_final_reuse_enabled and max_loops > 1
+                    and execution.terminal_outcome == "executed"
+                    and not _tool_call_is_mutating(tool_call)
+                    and not repair.shell_error_final_pending
+                    and not has_pending_internal_request()
+                )
+                if not offer_auto_followup and should_handoff_to_final_from_tool():
                     return answer_from_tool_results(
                         temperature=temperature,
                         max_tokens=max_tokens,
@@ -1026,8 +1037,11 @@ def run_tool_loop(
             and should_nudge_completion()
         ):
             request_completion_guard()
+        offer_auto_followup = (
+            offer_auto_followup and not repair.shell_error_final_pending and not has_pending_internal_request()
+        )
         if repair.shell_error_final_pending or not has_pending_internal_request():
-            if not turn.pending_completion_guard:
+            if not (turn.pending_completion_guard or offer_auto_followup):
                 return answer_from_tool_results(
                     temperature=temperature,
                     max_tokens=max_tokens,
@@ -1157,7 +1171,20 @@ def run_tool_loop(
             )
             else on_final_delta
         )
-        if on_phase_start:
+        auto_followup = offer_auto_followup and not has_pending_internal_request()
+        offer_auto_followup = False
+        if auto_followup:
+            followup_tools = native_auto.catalog(active_allowed_tool_names, include_analysis=False)
+
+            def native_followup():
+                result = runtime._request_native_auto(
+                    followup_tools, temperature=temperature, max_tokens=max_tokens, on_progress=on_progress,
+                    on_model_step=on_model_step, on_phase_start=on_phase_start, after_tool=True,
+                )
+                native_auto.admit(result, followup_tools)
+                return result
+
+        if on_phase_start and not auto_followup:
             on_phase_start(
                 ModelPhaseStart(
                     "tool_call",
@@ -1168,7 +1195,7 @@ def run_tool_loop(
             )
         try:
             result, shadow_report, attempt_id = observed_model_call(
-                lambda: runtime._chat_tool_call_once(
+                native_followup if auto_followup else lambda: runtime._chat_tool_call_once(
                     call_messages,
                     temperature=temperature,
                     max_tokens=tool_max_tokens,
@@ -1178,13 +1205,23 @@ def run_tool_loop(
                 ),
                 phase="tool_call",
             )
+        except ToolCallParseError:
+            if not auto_followup:
+                if artifact_verification_round:
+                    abort_pending_artifact()
+                raise
+            return answer_from_tool_results(
+                temperature=temperature, max_tokens=max_tokens, on_final_delta=on_final_delta,
+                on_progress=on_progress, on_model_step=on_model_step, on_phase_start=on_phase_start,
+                loop=state.tool_rounds + 2, use_tool_prompt=False,
+            )
         except BaseException:
             if artifact_verification_round:
                 abort_pending_artifact()
             raise
         produced_by_phase: str | None = "tool_call"
         last_result = result
-        if on_model_step:
+        if on_model_step and not auto_followup:
             on_model_step(
                 ModelStepMetrics.from_result(
                     loop=loop_index,
@@ -1418,7 +1455,7 @@ def run_tool_loop(
                 finish_reason="stop",
                 tool_calls=[],
             )
-        if result.tool_calls:
+        if result.tool_calls and not auto_followup:
             route_tool_call = command_tool_call_from_tool_calls(result.tool_calls, active_allowed_tool_names)
             if route_tool_call is not None:
                 if canonical_gate_enabled and _is_exact_canonical_tool_call(result.tool_calls[0]):
@@ -1441,11 +1478,12 @@ def run_tool_loop(
                     result,
                     "error: artifact was published but verification was not selected",
                 )
-            route_tool_call = command_like_tool_call(result.content, active_allowed_tool_names)
-            if route_tool_call is not None:
-                result = replace(result, content="", finish_reason="tool_calls", tool_calls=[route_tool_call])
+            if not auto_followup:
+                route_tool_call = command_like_tool_call(result.content, active_allowed_tool_names)
+                if route_tool_call is not None:
+                    result = replace(result, content="", finish_reason="tool_calls", tool_calls=[route_tool_call])
         repaired_decision: CanonicalToolDecision | None = None
-        if not result.tool_calls and healing_enabled:
+        if not result.tool_calls and healing_enabled and not auto_followup:
             repaired = build_tool_call_repair(
                 text=result.content,
                 tool_calls=result.tool_calls,

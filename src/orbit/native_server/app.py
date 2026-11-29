@@ -78,6 +78,8 @@ from orbit.native_llama.ornith_analysis_prefix import (
 )
 from orbit.native_llama.ornith_route_prefix import resolve_ornith_route_prefix_reuse
 from orbit.native_llama.qwen3_coder_route_prefix import resolve_qwen3_coder_route_prefix_reuse
+from orbit.runtime.native_auto import PROTOCOL as NATIVE_AUTO_TOOLS_PROTOCOL, is_request as is_native_auto_request
+from orbit.runtime.native_auto import MIXED_OUTPUT_ERROR
 from orbit.native_server.protocol import (
     ContinueRequest,
     DEFAULT_SESSION_ID,
@@ -359,6 +361,9 @@ class OrbitNativeServer:
         elif timings.output_tokens >= request.max_tokens and not timings.cancelled and not stopped:
             finish_reason = "length"
         tool_calls = getattr(completion, "tool_calls", ())
+        if (finish_reason != "cancelled" and tool_calls and content.strip() and request.tools and request.tool_choice == "auto"
+                and is_native_auto_request(request.messages)):
+            raise RuntimeError(MIXED_OUTPUT_ERROR)
         # A structurally parsed call must not turn a budget-truncated generation
         # into an executable completion. The canonical gate remains authoritative
         # after this transport-level finish reason is preserved.
@@ -632,6 +637,7 @@ class OrbitNativeHandler(BaseHTTPRequestHandler):
                     "orbit_build": PROCESS_BUILD_IDENTITY.to_dict(),
                     # This protocol version rejects unsupported required grammars.
                     "required_tool_decoding": True,
+                    "native_auto_tools_protocol": NATIVE_AUTO_TOOLS_PROTOCOL,
                     "artifact_content_protocol": {
                         "id": ARTIFACT_CONTENT_PROTOCOL_ID,
                         "version": ARTIFACT_CONTENT_PROTOCOL_VERSION,
