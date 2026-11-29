@@ -85,6 +85,7 @@ class NativeAutoToolsTests(unittest.TestCase):
         self.assertEqual(len(backend.requests), 1)
         self.assertEqual(steps[0].phase, "native_auto")
         self.assertEqual(runtime.messages[-1], {"role": "assistant", "content": result.content})
+        self.assertEqual([message["role"] for message in backend.requests[0][0]], ["system", "user"])
         tools = {tool["function"]["name"]: tool["function"]["parameters"]
                  for tool in backend.requests[0][1]}
         for original in tool_definitions():
@@ -95,6 +96,19 @@ class NativeAutoToolsTests(unittest.TestCase):
                 advertised = tools[function["name"]]["properties"][name]
                 for bound in ("minimum", "maximum"):
                     self.assertEqual(advertised.get(bound), field.get(bound))
+
+    def test_native_auto_adds_history_guidance_after_existing_conversation(self):
+        backend = FakeBackend(_result("The length is three meters."))
+        runtime = ChatRuntime(backend)
+        runtime.messages.extend((
+            {"role": "user", "content": "What length did we agree on?"},
+            {"role": "assistant", "content": "Three meters."},
+        ))
+        runtime.ask_auto("Repeat the measurement.", workdir=".", temperature=0, max_tokens=256)
+        messages, _ = backend.requests[0]
+        self.assertEqual(messages[-2], {"role": "user", "content": "Repeat the measurement."})
+        self.assertEqual(messages[-1], {"role": "system", "content": native_auto.CONVERSATION_PROMPT})
+        self.assertFalse(any(message.get("content") == native_auto.CONVERSATION_PROMPT for message in runtime.messages))
 
     def test_structured_native_call_uses_existing_tool_loop(self):
         backend = FakeBackend(_result(finish="tool_calls", calls=[_call()]))
