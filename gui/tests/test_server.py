@@ -1,0 +1,341 @@
+"""Local GUI boundary checks; no model weights, native loads or user sessions."""
+from __future__ import annotations
+
+import io
+import json
+import os
+from types import SimpleNamespace
+from pathlib import Path
+import queue
+import socket
+import tempfile
+import threading
+import unittest
+from unittest.mock import Mock, patch
+
+import gui.server as gui
+
+
+class GuiCompatibilityTests(unittest.TestCase):
+    def state(self, root):
+        return gui.GuiState(base_url="http://127.0.0.1:12120", workdir=Path(root),
+                            session_root=Path(root)/"sessions",
+                            manager=gui.ServerManager(base_url="http://127.0.0.1:12120", manages=True))
+
+    def handler(self, state):
+        h = object.__new__(gui.GuiRequestHandler)
+        h.server = gui.GuiServer(("127.0.0.1", 0), state)
+        self.addCleanup(h.server.server_close)
+        h._send_json = Mock()
+        return h
+
+    def test_split_reasoning_markers_at_every_character(self):
+        splitter = gui._ReasoningDeltaSplitter()
+        visible, thought = [], []
+        for char in "start" + gui._THOUGHT_START + "reasoning here" + gui._THOUGHT_END + "answer":
+            splitter.write(char, emit_visible=visible.append, emit_reasoning=thought.append)
+        self.assertEqual("".join(visible), "startanswer")
+        self.assertEqual("".join(thought), "reasoning here")
+
+    def test_reasoning_streams_before_end_marker(self):
+        splitter = gui._ReasoningDeltaSplitter()
+        thought = []
+        splitter.write(gui._THOUGHT_START+"live reasoning", emit_visible=Mock(), emit_reasoning=thought.append)
+        self.assertEqual("".join(thought), "live reasoning")
+
+    def test_reset_refused_while_worker_owns_conversation(self):
+        with tempfile.TemporaryDirectory() as root:
+            state = self.state(root)
+            state.runtime.messages.append({"role":"user", "content":"preserve"})
+            state.busy.acquire()
+            h = self.handler(state)
+            h._send_reset(state)
+            self.assertEqual(h._send_json.call_args.kwargs["status"],409)
+            self.assertEqual(len(state.runtime.messages),1)
+            self.assertTrue(state.busy.locked())
+            state.busy.release()
+
+    def test_model_switch_refused_without_releasing_other_worker_lock(self):
+        with tempfile.TemporaryDirectory() as root:
+            state = self.state(root)
+            state.busy.acquire()
+            h = self.handler(state)
+            h._handle_model_switch(state,"inkling2-mini-ud-q4-k-m",None)
+            self.assertEqual(h._send_json.call_args.kwargs["status"],409)
+            self.assertTrue(state.busy.locked())
+            state.busy.release()
+
+    def test_adopted_server_refusal_preserves_history(self):
+        with tempfile.TemporaryDirectory() as root:
+            state = self.state(root)
+            state.manager.adopted = True
+            state.runtime.messages.append({"role":"user","content":"keep"})
+            h = self.handler(state)
+            h._handle_model_switch(state,"inkling2-mini-ud-q4-k-m",None)
+            self.assertEqual(h._send_json.call_args.kwargs["status"],409)
+            self.assertEqual(len(state.runtime.messages),1)
+
+    def test_failed_restart_preserves_session_and_history(self):
+        with tempfile.TemporaryDirectory() as root:
+            state = self.state(root)
+            state.runtime.messages.append({"role":"user","content":"keep"})
+            state.session_name="old.json"
+            state.manager.restart=Mock(return_value=False)
+            h=self.handler(state)
+            with patch.object(gui,"discover_model_rows",return_value=[{"available":True,"verified":True,"backend_ready":True,"selectable":True,"model_id":"candidate","path":"/model.gguf"}]):
+                h._handle_model_switch(state,"candidate",None)
+            self.assertEqual(h._send_json.call_args.kwargs["status"],500)
+            self.assertEqual(len(state.runtime.messages),1)
+            self.assertEqual(state.session_name,"old.json")
+            self.assertFalse(state.busy.locked())
+
+    def test_unlisted_model_cannot_start_a_backend(self):
+        with tempfile.TemporaryDirectory() as root:
+            state=self.state(root);state.manager.restart=Mock()
+            h=self.handler(state)
+            with patch.object(gui,"discover_model_rows",return_value=[]):
+                h._handle_model_switch(state,None,"/arbitrary/path.gguf")
+            self.assertEqual(h._send_json.call_args.kwargs["status"],400)
+            state.manager.restart.assert_not_called()
+
+    def test_spawn_preserves_port_and_cpu_profile(self):
+        with tempfile.TemporaryDirectory() as root:
+            manager=gui.ServerManager(base_url="http://127.0.0.1:15321",manages=True,
+                                      server_args=["--ctx","8192","--repack","off"])
+            manager._log_path=Path(root)/"server.log"
+            with patch.object(gui.subprocess,"Popen") as popen:
+                manager._spawn(["--model-id","inkling2-mini-ud-q4-k-m"])
+            argv=popen.call_args.args[0]
+            self.assertEqual(argv[argv.index("--port")+1],"15321")
+            self.assertIn("--ctx",argv);self.assertIn("--repack",argv)
+            self.assertNotIn("--mtp",argv)
+
+    def test_readiness_rejects_foreign_responder_while_child_is_alive(self):
+        manager=gui.ServerManager(base_url="http://127.0.0.1:12121",manages=True)
+        manager._process=Mock();manager._process.poll.return_value=None
+        manager._expected_selection=["--model-id","candidate"]
+        manager._server_reachable=Mock(return_value=True)
+        manager._read_props=Mock(return_value={"model_id":"candidate","model_path":"/candidate.gguf","ctx_size":8192})
+        manager._owns_listener=Mock(return_value=False)
+        self.assertFalse(manager.wait_ready(timeout=.001))
+
+    def test_readiness_requires_selected_model_identity(self):
+        manager=gui.ServerManager(base_url="http://127.0.0.1:12121",manages=True)
+        manager._process=Mock();manager._process.poll.return_value=None
+        manager._expected_selection=["--model-id","candidate"]
+        manager._owns_listener=Mock(return_value=True)
+        manager._read_props=Mock(return_value={"model_id":"other","model_path":"/other.gguf","ctx_size":8192})
+        self.assertFalse(manager.wait_ready(timeout=.001))
+
+    def test_listener_ownership_matches_actual_child_fd(self):
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1",0));listener.listen(1)
+            manager=gui.ServerManager(base_url=f"http://127.0.0.1:{listener.getsockname()[1]}",manages=True)
+            manager._process=Mock(pid=os.getpid());manager._process.poll.return_value=None
+            self.assertTrue(manager._owns_listener())
+            manager._process.pid=99999999
+            self.assertFalse(manager._owns_listener())
+
+    def test_spawn_refuses_occupied_port_before_launching_child(self):
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1",0));listener.listen(1)
+            manager=gui.ServerManager(base_url=f"http://127.0.0.1:{listener.getsockname()[1]}",manages=True)
+            with patch.object(gui.subprocess,"Popen") as popen,self.assertRaises(OSError):
+                manager._spawn([])
+            popen.assert_not_called()
+
+    def test_compaction_invalidates_context_count_even_without_length_change(self):
+        with tempfile.TemporaryDirectory() as root:
+            state=self.state(root);state._context_cache=((2,"on",False),100)
+            state.runtime.compact_old_tool_results=Mock(return_value=SimpleNamespace(items=[],saved_tokens=12,cancelled=False))
+            state.compact_tools()
+            self.assertIsNone(state._context_cache[0])
+            state._context_cache=((2,"on",False),100)
+            state.runtime.compact_memory_now=Mock(return_value=SimpleNamespace(changed=True,reason="done",estimated_tokens_before=100,estimated_tokens_after=60))
+            state.compact_memory()
+            self.assertIsNone(state._context_cache[0])
+
+    def test_only_local_http_backend_urls(self):
+        for url in ("https://localhost:12120","http://example.com:12120","http://user@127.0.0.1:12120","http://127.0.0.1/path"):
+            with self.subTest(url=url),self.assertRaises(ValueError):
+                gui.ServerManager(base_url=url,manages=True)
+
+    def test_status_never_counts_tokens_during_generation(self):
+        with tempfile.TemporaryDirectory() as root:
+            state=self.state(root);state.busy.acquire()
+            state.context_used_tokens=Mock(side_effect=AssertionError("must not count"))
+            props={"model_path":"/models/Inkling.gguf","model_id":"inkling2-mini-ud-q4-k-m","ctx_size":8192,
+                   "model_compatibility":{"reasoning_behavior":"always","verified":True}}
+            with patch.object(gui.urllib.request,"urlopen",return_value=io.BytesIO(json.dumps(props).encode())):
+                status=state.status_payload()
+            self.assertTrue(status["busy"]);self.assertTrue(status["reasoning_required"])
+            state.context_used_tokens.assert_not_called();state.busy.release()
+
+    def test_disconnect_keeps_lock_until_worker_has_stopped(self):
+        with tempfile.TemporaryDirectory() as root:
+            state=self.state(root);h=self.handler(state)
+            h.send_response=Mock();h.send_header=Mock();h.end_headers=Mock()
+            h.wfile=Mock();h.wfile.write.side_effect=BrokenPipeError
+            release=threading.Event();finished=threading.Event()
+            def blocked_turn(state,prompt,events,**kwargs):
+                try:
+                    events.put({"type":"delta","text":"partial"})
+                    release.wait(8)
+                finally:
+                    events.put(None);finished.set()
+            with patch.object(gui,"run_turn",blocked_turn):
+                h._handle_chat(state,"hello")
+                try:
+                    self.assertTrue(state.abort_event.is_set())
+                    self.assertTrue(state.busy.locked())
+                finally:
+                    release.set();finished.wait(3)
+            self.assertTrue(state.busy.acquire(timeout=2));state.busy.release()
+
+    def test_completed_stream_disconnect_cannot_cancel_new_turn(self):
+        with tempfile.TemporaryDirectory() as root:
+            state=self.state(root);h=self.handler(state)
+            h.send_response=Mock();h.send_header=Mock();h.end_headers=Mock()
+            h.wfile=Mock()
+            finished=threading.Event()
+            def completed_turn(state,prompt,events,**kwargs):
+                events.put({"type":"delta","text":"answer"})
+                events.put(None)
+            def disconnected_write(data):
+                # Wait until the completed worker has unlocked the conversation.
+                self.assertTrue(state.busy.acquire(timeout=3))
+                state.abort_event=threading.Event()  # the subsequent turn's token
+                finished.set()
+                raise BrokenPipeError
+            h.wfile.write.side_effect=disconnected_write
+            with patch.object(gui,"run_turn",completed_turn):
+                h._handle_chat(state,"first")
+            self.assertTrue(finished.is_set())
+            self.assertFalse(state.abort_event.is_set())
+            self.assertTrue(state.busy.locked())
+            state.busy.release()
+
+    def test_rejected_post_body_cannot_smuggle_authorized_abort(self):
+        with tempfile.TemporaryDirectory() as root:
+            state=self.state(root)
+            server=gui.GuiServer(("127.0.0.1",0),state)
+            thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start()
+            port=server.server_address[1]
+            inner=(f"POST /api/abort HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"
+                   "X-Orbit-Gui: 1\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}").encode()
+            try:
+                for path,host in (("/api/chat",f"127.0.0.1:{port}"),("/unknown",f"127.0.0.1:{port}"),("/api/chat","evil.example")):
+                    with self.subTest(path=path,host=host),socket.create_connection(("127.0.0.1",port),timeout=3) as sock:
+                        outer=(f"POST {path} HTTP/1.1\r\nHost: {host}\r\nContent-Type: text/plain\r\nContent-Length: {len(inner)}\r\n\r\n").encode()+inner
+                        sock.sendall(outer);received=b""
+                        while True:
+                            chunk=sock.recv(4096)
+                            if not chunk:break
+                            received+=chunk
+                        self.assertEqual(received.count(b"HTTP/1.1"),1,received)
+                        self.assertNotIn(b"200 OK",received)
+                        self.assertFalse(state.abort_event.is_set())
+            finally:
+                server.shutdown();server.server_close();thread.join(3)
+
+    def test_settings_reject_invalid_types_and_unbounded_values(self):
+        for payload in ({"max_tokens":True},{"max_tokens":100000},{"temperature":float('nan')},{"think":"yes"},{"tools":"shell"}):
+            with self.subTest(payload=payload),self.assertRaises(ValueError):gui._parse_settings(payload)
+        self.assertEqual(gui._parse_settings({}).max_tokens,2048)
+
+    def test_named_effort_settings_reach_backend_and_survive_new_conversation(self):
+        from orbit.reasoning import REASONING_EFFORT_LEVELS
+        with tempfile.TemporaryDirectory() as root:
+            state=self.state(root)
+            for effort in REASONING_EFFORT_LEVELS:
+                settings=gui._parse_settings({"reasoning_effort":effort,"think":True})
+                self.assertFalse(settings.think)
+                state.apply_settings(settings)
+                self.assertEqual(state.backend.reasoning_effort,effort)
+                self.assertEqual(state.runtime.backend.reasoning_effort,effort)
+                self.assertEqual(settings.as_payload()["reasoning_effort"],effort)
+                state.session_new()
+                self.assertEqual(state.backend.reasoning_effort,effort)
+            for value in ("unknown",0,False):
+                with self.assertRaises(ValueError):gui._parse_settings({"reasoning_effort":value})
+            self.assertTrue(gui._parse_settings({"think":True}).think)
+
+    def test_answer_metrics_survive_fresh_state_session_reload(self):
+        with tempfile.TemporaryDirectory() as root:
+            state=self.state(root)
+            messages=[{"role":"user","content":"hello"},{"role":"assistant","content":"world"}]
+            state.runtime.messages.extend(messages)
+            state.backend.display_model_name=Mock(return_value="test-model")
+            metrics={"usage":{"prompt_tokens":20,"completion_tokens":5,"cached_tokens":0},"elapsed":1.25,"finish_reason":"stop"}
+            state.record_answer_metrics("world",metrics)
+            self.assertEqual(state.runtime.persistent_messages(),messages)
+            self.assertTrue(state.session_save()["ok"])
+            fresh=self.state(root)
+            loaded=fresh.session_load(state.session_name)
+            self.assertEqual(loaded["messages"][-1]["metrics"],metrics)
+            self.assertEqual(fresh.history_payload()["messages"][-1]["metrics"],metrics)
+            fresh.runtime.messages[0]["content"]="different question"
+            self.assertNotIn("metrics",fresh.history_payload()["messages"][-1])
+            fresh.session_new()
+            self.assertFalse(fresh.answer_metrics)
+
+    def test_clear_sessions_removes_only_own_metrics_sidecars(self):
+        with tempfile.TemporaryDirectory() as root:
+            state=self.state(root)
+            state.runtime.messages.extend([{"role":"user","content":"hello"},{"role":"assistant","content":"world"}])
+            state.backend.display_model_name=Mock(return_value="test-model")
+            state.record_answer_metrics("world",{"elapsed":1})
+            state.session_save();path=state._metrics_path()
+            other=path.parent/"other-workspace.json";other.write_text("{}")
+            self.assertTrue(path.exists())
+            state.session_clear_all()
+            self.assertFalse(path.exists());self.assertTrue(other.exists())
+
+    def test_successful_turn_saves_same_metrics_before_done(self):
+        with tempfile.TemporaryDirectory() as root:
+            state=self.state(root);state.settings.tools="off"
+            state.backend.display_model_name=Mock(return_value="test-model")
+            def answer(prompt,**kwargs):
+                state.runtime.messages.extend([{"role":"user","content":prompt},{"role":"assistant","content":"world"}])
+                kwargs["on_model_step"](SimpleNamespace(prompt_tokens=20,completion_tokens=5,cached_tokens=0,phase="chat",loop=1,finish_reason="stop",generation_tokens_per_second=5,tool_calls=0,retry_reason=None))
+                return SimpleNamespace(content="world",reasoning_content="",model="test",finish_reason="stop",prompt_tokens=20,completion_tokens=5,cached_tokens=0,prompt_tokens_per_second=10,generation_tokens_per_second=5)
+            state.runtime.ask_chat=Mock(side_effect=answer)
+            events=queue.Queue();gui.run_turn(state,"hello",events)
+            rows=[]
+            while not events.empty():rows.append(events.get())
+            done=next(e for e in rows if e and e["type"]=="done")
+            fresh=self.state(root);restored=fresh.session_load(state.session_name)["messages"][-1]["metrics"]
+            self.assertEqual(restored["elapsed"],done["elapsed"])
+            self.assertEqual(restored["usage"]["completion_tokens"],5)
+
+    def test_session_roundtrip_and_path_escape_refused(self):
+        with tempfile.TemporaryDirectory() as root:
+            state=self.state(root)
+            state.runtime.messages.extend([{"role":"user","content":"hello"},{"role":"assistant","content":"world"}])
+            state.backend.display_model_name=Mock(return_value="test-model")
+            self.assertTrue(state.session_save()["ok"])
+            loaded=state.session_load(state.session_name)
+            self.assertTrue(loaded["ok"])
+            self.assertEqual(loaded["messages"][-1]["content"],"world")
+            self.assertFalse(state.session_load("../outside.json")["ok"])
+
+    def test_new_conversations_do_not_reuse_evidence_turn_ownership(self):
+        with tempfile.TemporaryDirectory() as root:
+            state=self.state(root)
+            first=state.runtime._begin_user_turn()
+            state.session_new()
+            second=state.runtime._begin_user_turn()
+            state.connect_backend(state.backend.base_url)
+            third=state.runtime._begin_user_turn()
+            self.assertEqual(len({first,second,third}),3)
+            self.assertTrue(all(value.startswith("turn_gui_") for value in (first,second,third)))
+
+    def test_actual_discovery_does_not_load_native_library(self):
+        from orbit.native_llama import bindings
+        with patch.object(bindings,"LlamaLibrary",side_effect=AssertionError("no native during discovery")):
+            rows=gui.discover_model_rows()
+        self.assertTrue(rows)
+        inkling=next(row for row in rows if row["model_id"]=="inkling2-mini-ud-q4-k-m")
+        self.assertTrue(inkling["verified"])
+
+if __name__ == "__main__":unittest.main()

@@ -2,14 +2,18 @@ from __future__ import annotations
 
 import hashlib
 import os
+from contextlib import contextmanager
+from contextvars import ContextVar
+from time import monotonic
 import re
 import signal
 import shlex
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
+from orbit.backend.base import StreamConsumerAbort
 from orbit.runtime.file_tools import (
     MAX_CHUNK_FILE_BYTES,
     MAX_FULL_DOCUMENT_BYTES,
@@ -353,6 +357,8 @@ def execute_exec_shell_full_command(arguments: dict[str, Any], *, workdir: Path,
     docx_result = _read_exact_docx_target(raw_command, workdir=workdir)
     if docx_result is not None:
         return _bounded_text(docx_result, output_size)
+    if raw_command == _COMPACT_DOCUMENT_COMMAND.get():
+        return "error: compact document read requires a supported file inside the workspace"
     exact_text_result = _read_exact_cat_target(raw_command, workdir=workdir)
     if exact_text_result is not None:
         return exact_text_result
@@ -417,7 +423,32 @@ def execute_exec_shell_full_command(arguments: dict[str, Any], *, workdir: Path,
     return _bounded_text(content, output_size)
 
 
+_SHELL_INTERRUPT: ContextVar[Callable[[], None] | None] = ContextVar("shell_interrupt", default=None)
+_COMPACT_DOCUMENT_COMMAND: ContextVar[str | None] = ContextVar("compact_document_command", default=None)
+
+
+@contextmanager
+def compact_document_read_scope(command: str):
+    token = _COMPACT_DOCUMENT_COMMAND.set(command)
+    try:
+        yield
+    finally:
+        _COMPACT_DOCUMENT_COMMAND.reset(token)
+
+
+@contextmanager
+def shell_interrupt_scope(interrupt: Callable[[], None]):
+    token = _SHELL_INTERRUPT.set(interrupt)
+    try:
+        yield
+    finally:
+        _SHELL_INTERRUPT.reset(token)
+
+
 def _run_shell_command(raw_command: str, *, cwd: Path, env: dict[str, str], timeout: int) -> subprocess.CompletedProcess[str]:
+    interrupt = _SHELL_INTERRUPT.get()
+    if interrupt is not None:
+        interrupt()
     process = subprocess.Popen(
         raw_command,
         cwd=cwd,
@@ -429,7 +460,35 @@ def _run_shell_command(raw_command: str, *, cwd: Path, env: dict[str, str], time
         start_new_session=(os.name == "posix"),
     )
     try:
-        stdout, stderr = process.communicate(timeout=timeout)
+        if interrupt is None:
+            stdout, stderr = process.communicate(timeout=timeout)
+        else:
+            deadline = monotonic() + timeout
+            while True:
+                interrupt()
+                remaining = deadline - monotonic()
+                if remaining <= 0:
+                    raise subprocess.TimeoutExpired(raw_command, timeout)
+                try:
+                    stdout, stderr = process.communicate(timeout=min(0.1, remaining))
+                except subprocess.TimeoutExpired:
+                    continue
+                interrupt()
+                break
+    except StreamConsumerAbort:
+        _terminate_process_tree(process)
+        try:
+            process.communicate(timeout=1)
+        except subprocess.TimeoutExpired:
+            if os.name == "posix":
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            process.stdout.close()
+            process.stderr.close()
+            process.wait()
+        raise
     except subprocess.TimeoutExpired as exc:
         _terminate_process_tree(process)
         stdout, stderr = process.communicate()

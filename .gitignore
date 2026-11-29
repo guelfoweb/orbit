@@ -53,3 +53,6 @@ src/orbit/native_llama/vendor/shim/orbit-mtp-completion
 !src/orbit/native_llama/vendor/families/mainline_support/source/llama.cpp/src/models/**
 !src/orbit/native_llama/vendor/families/mainline_support/source/llama.cpp/tools/mtmd/models/
 !src/orbit/native_llama/vendor/families/mainline_support/source/llama.cpp/tools/mtmd/models/**
+
+/gui/.runtime/
+/gui/*.log

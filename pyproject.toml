@@ -11,7 +11,7 @@ requires-python = ">=3.11"
 dependencies = []
 
 [project.scripts]
-orbit = "orbit.terminal.cli:main"
+orbit = "orbit.local_entry:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

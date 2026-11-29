@@ -134,7 +134,9 @@ def run_tool_loop(
     )
     evidence_store = runtime.evidence_store
     if evidence_store is None:
-        evidence_store = EvidenceStore.for_workdir(Path(workdir))
+        root = getattr(runtime, "evidence_root", None)
+        options = {"root": root} if root is not None else {}
+        evidence_store = EvidenceStore.for_workdir(Path(workdir), **options)
         runtime.evidence_store = evidence_store
     tools = executor.tool_definitions()
     canonical_gate_enabled = resolve_tool_call_canonical_gate().enabled
