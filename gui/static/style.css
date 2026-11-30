@@ -99,7 +99,7 @@ a { color: var(--green); text-underline-offset: 3px; }
 #conversation-title { font-size: 15px; font-weight: 670; margin: 0; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .connection { display: flex; align-items: center; min-width: 0; max-width: 62%; gap: 7px; }
 #header-model { display: flex; align-items: center; gap: 10px; min-width: 0; text-align: left; font-size: 11px; padding: 8px 10px; }
-.model { font-weight: 620; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#model-badge { font-weight: 620; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .badge { color: var(--dim); white-space: nowrap; display: flex; align-items: center; gap: 6px; }
 .badge::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: var(--dim); }
 .badge.on::before { background: var(--focus); }
