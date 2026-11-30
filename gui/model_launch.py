@@ -12,6 +12,45 @@ def available_threads() -> int:
     return os.cpu_count() or 1
 
 
+def cgroup_memory_budget(
+    membership: Path = Path("/proc/self/cgroup"), cgroup_root: Path = Path("/sys/fs/cgroup"),
+) -> int | None:
+    """Return the tightest Linux cgroup v2 memory budget inherited by the server."""
+    try:
+        entry = next((line[3:] for line in membership.read_text().splitlines()
+                      if line.startswith("0::")), "")
+    except OSError:
+        return None
+    group = Path(entry)
+    if not group.is_absolute() or ".." in group.parts:
+        return None
+    relative = group.relative_to("/")
+    limits = []
+    for folder in (relative, *relative.parents):
+        for name in ("memory.high", "memory.max"):
+            try:
+                value = (cgroup_root / folder / name).read_text().strip()
+            except OSError:
+                continue
+            if value.isascii() and value.isdecimal():
+                limits.append(int(value))
+    return min(limits, default=None)
+
+
+def cpu_model_memory_error(model: Path, budget: int) -> str | None:
+    from orbit.native_llama.gguf_split import split_sibling_names
+
+    try:
+        model_bytes = sum(model.with_name(name).stat().st_size for name in split_sibling_names(model.name))
+    except (OSError, ValueError):
+        return None
+    if model_bytes <= budget:
+        return None
+    return (f"This model's files total {model_bytes / 2**30:.1f} GiB. "
+            f"The GUI server's memory budget is {budget / 2**30:.1f} GiB. "
+            "Choose a smaller model for this server.")
+
+
 def steering_supported(model_id: str | None) -> bool:
     return model_id == "inkling2-mini-ud-iq1-s" and find_spec("orbit.native_llama.directional_steering") is not None
 

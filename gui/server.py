@@ -73,12 +73,12 @@ class AdoptedServerError(RuntimeError):
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 if __package__:
-    from .model_launch import ModelLaunch, available_threads, steering_supported
+    from .model_launch import ModelLaunch, available_threads, cgroup_memory_budget, cpu_model_memory_error, steering_supported
     from .runtime_bundle import ACTIVE_ROOT, verify as _verify_runtime, runtime_environment
     from .source_links import current_source_links, clean_source_links, clean_search_results, search_result_links
     from .workspace_upload import AttachmentTooLarge, import_direction_stream, import_document, import_document_stream
 else:
-    from model_launch import ModelLaunch, available_threads, steering_supported
+    from model_launch import ModelLaunch, available_threads, cgroup_memory_budget, cpu_model_memory_error, steering_supported
     from runtime_bundle import ACTIVE_ROOT, verify as _verify_runtime, runtime_environment
     from source_links import current_source_links, clean_source_links, clean_search_results, search_result_links
     from workspace_upload import AttachmentTooLarge, import_direction_stream, import_document, import_document_stream
@@ -606,6 +606,30 @@ class ServerManager:
                 return props.get('model_id') == model_id
             return bool(model_path and props.get('model_path') and
                         Path(model_path).resolve() == Path(props['model_path']).resolve())
+
+    def cpu_switch_memory_error(self, selection: list[str]) -> str | None:
+        budget = cgroup_memory_budget()
+        if budget is None:
+            return None
+
+        from orbit.native_llama.model_registry import get_manifest, resolve_model, resolve_models_dir
+        from orbit.native_server.app import build_parser
+
+        args = build_parser().parse_args([*self.server_args, *selection])
+        if args.low_memory:
+            return None
+        # A registered ID can appear on multiple discovery rows. Check the
+        # canonical target the child resolves, including explicit overrides.
+        if not args.model_id:
+            return cpu_model_memory_error(_REPO_ROOT / args.model.expanduser(), budget)
+        models_dir = resolve_models_dir(args.models_dir, start=_REPO_ROOT).path
+        model = resolve_model(
+            get_manifest(args.model_id),
+            models_dir=_REPO_ROOT / models_dir,
+            hf_cache=_REPO_ROOT / args.hf_cache if args.hf_cache else None,
+            target_override=_REPO_ROOT / args.model if args.model else None,
+        ).target_path
+        return cpu_model_memory_error(model, budget)
 
     def restart(self, extra_args: list[str], launch: ModelLaunch | None = None) -> bool:
         """Stop the current server (if we own it) and start a new one.
@@ -1927,11 +1951,21 @@ class GuiRequestHandler(BaseHTTPRequestHandler):
                 extra += ['--threads', '1', '--threads-batch', '1']
             try:
                 options = {'launch': launch} if launch is not None else {}
-                ok = manager.matches_loaded(selected['model_id'], selected['path'], accelerator, **options) or manager.restart(extra, **options)
+                ok = manager.matches_loaded(selected['model_id'], selected['path'], accelerator, **options)
+                if not ok:
+                    if accelerator == "cpu":
+                        memory_error = manager.cpu_switch_memory_error(extra)
+                        if memory_error:
+                            self._send_json({"error": memory_error}, status=409)
+                            return
+                    ok = manager.restart(extra, **options)
             except AdoptedServerError as exc:
                 self._send_json({"error": str(exc)}, status=409)
                 return
-            except (OSError, RuntimeError) as exc:
+            except subprocess.TimeoutExpired:
+                self._send_json({"error": "Model shutdown timed out. Wait for it to stop before switching again."}, status=503)
+                return
+            except (OSError, RuntimeError, KeyError, ValueError) as exc:
                 self._send_json({"error": f"Server startup failed: {exc}"}, status=500)
                 return
             if not ok:

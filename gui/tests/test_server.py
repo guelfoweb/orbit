@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from pathlib import Path
 import queue
 import socket
+import subprocess
 import tempfile
 import threading
 import unittest
@@ -15,6 +16,7 @@ from unittest.mock import Mock, patch
 
 import gui.server as gui
 from orbit.backend.base import NativeAutoMixedOutputError
+from orbit.native_llama.model_registry import get_manifest, local_model_path
 from orbit.runtime.native_auto import MIXED_OUTPUT_ERROR
 
 
@@ -84,8 +86,10 @@ class GuiCompatibilityTests(unittest.TestCase):
             state.session_name="old.json"
             state.manager.restart=Mock(return_value=False)
             h=self.handler(state)
-            with patch.object(gui,"discover_model_rows",return_value=[{"available":True,"verified":True,"backend_ready":True,"selectable":True,"model_id":"candidate","path":"/model.gguf"}]):
+            with (patch.object(gui, "cgroup_memory_budget", return_value=None),
+                  patch.object(gui,"discover_model_rows",return_value=[{"available":True,"verified":True,"backend_ready":True,"selectable":True,"model_id":"candidate","path":"/model.gguf"}])):
                 h._handle_model_switch(state,"candidate",None)
+            state.manager.restart.assert_called_once()
             self.assertEqual(h._send_json.call_args.kwargs["status"],500)
             self.assertEqual(len(state.runtime.messages),1)
             self.assertEqual(state.session_name,"old.json")
@@ -104,6 +108,76 @@ class GuiCompatibilityTests(unittest.TestCase):
                 for trial in (False, True):
                     with patch.object(gui, "IQ1S_TRIAL_ENABLED", trial):
                         self.assertIs(gui.discover_model_rows()[0]["intel_gpu_ready"], not trial)
+
+    def test_canonical_model_exceeding_gui_budget_preserves_the_loaded_session(self):
+        with tempfile.TemporaryDirectory() as root:
+            state = self.state(root)
+            handler = self.handler(state)
+            state.runtime.messages.append({"role": "user", "content": "Previous chat."})
+            model_id = "ornith15-35b-a3b-q4-k-m"
+            state.manager.server_args = ["--models-dir", root]
+            target = local_model_path(get_manifest(model_id).target, models_dir=Path(root))
+            target.parent.mkdir(parents=True)
+            target.write_bytes(b"x" * 80)
+            duplicate = Path(root) / "duplicate.gguf"
+            duplicate.write_bytes(b"x" * 20)
+            row = {"available": True, "verified": True, "backend_ready": True,
+                   "model_id": model_id, "path": str(duplicate)}
+            with (patch.object(gui, "discover_model_rows", return_value=[row]),
+                  patch.object(gui, "cgroup_memory_budget", return_value=40),
+                  patch.object(state.manager, "restart") as restart):
+                handler._handle_model_switch(state, model_id, None)
+            self.assertEqual(handler._send_json.call_args.kwargs["status"], 409)
+            self.assertIn("memory budget", handler._send_json.call_args.args[0]["error"])
+            restart.assert_not_called()
+            self.assertEqual(state.runtime.messages[-1]["content"], "Previous chat.")
+            self.assertFalse(state.busy.locked())
+
+    def test_model_switch_waits_until_previous_process_exits(self):
+        manager = gui.ServerManager(base_url="http://127.0.0.1:12120", manages=True)
+        previous = Mock()
+        previous.poll.return_value = None
+        previous.wait.side_effect = lambda **kwargs: setattr(previous.poll, "return_value", 0)
+        manager._process = previous
+        selection = ["--model-id", "new"]
+
+        def spawn(args):
+            self.assertEqual(args, selection)
+            self.assertEqual(previous.poll(), 0)
+            self.assertIsNone(manager._process)
+
+        with (patch.object(gui, "_wait_for_port_free"),
+              patch.object(manager, "_spawn", side_effect=spawn) as start,
+              patch.object(manager, "wait_ready", return_value=True)):
+            self.assertTrue(manager.restart(selection))
+        previous.terminate.assert_called_once()
+        previous.wait.assert_called_once_with(timeout=15)
+        start.assert_called_once()
+
+    def test_model_switch_does_not_spawn_when_previous_process_cannot_stop(self):
+        with tempfile.TemporaryDirectory() as root:
+            state = self.state(root)
+            previous = Mock()
+            previous.poll.return_value = None
+            previous.wait.side_effect = subprocess.TimeoutExpired("orbit", 10)
+            state.manager._process = previous
+            state.session_name = "keep.json"
+            handler = self.handler(state)
+            row = {"available": True, "verified": True, "backend_ready": True,
+                   "model_id": "new", "path": "/new.gguf"}
+            with (patch.object(gui, "discover_model_rows", return_value=[row]),
+                  patch.object(gui, "cgroup_memory_budget", return_value=None),
+                  patch.object(state.manager, "matches_loaded", return_value=False),
+                  patch.object(state.manager, "_spawn") as start):
+                handler._handle_model_switch(state, "new", None)
+            start.assert_not_called()
+            previous.terminate.assert_called_once()
+            previous.kill.assert_called_once()
+            self.assertEqual(previous.wait.call_count, 2)
+            self.assertIs(state.manager._process, previous)
+            self.assertEqual(handler._send_json.call_args.kwargs["status"], 503)
+            self.assertEqual(state.session_name, "keep.json")
+            self.assertFalse(state.busy.locked())
 
     def test_unlisted_model_cannot_start_a_backend(self):
         with tempfile.TemporaryDirectory() as root:
