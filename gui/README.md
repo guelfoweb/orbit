@@ -52,8 +52,9 @@ and its tooltip shows the activation component.
 
 ### LAB
 
-Open **LAB** in the managed GUI and select a verified local model for baseline
-runs. To compare steering scales, load Inkling IQ1_S on CPU, choose an
+Open **LAB** in the managed GUI or visit [the full LAB page](http://127.0.0.1:8770/lab).
+Select a verified local model for baseline runs. To compare steering scales,
+load Inkling IQ1_S on CPU, choose an
 **Experiment** and **Prompt variant**, and describe the desired answer in
 **Expected result**. For example, with **Red kite**, enter “The character names
 the red kite as the only object in the box.”
@@ -62,8 +63,13 @@ the red kite as the only object in the box.”
 scales. Inkling judges the three answers against the expected result with
 steering and tools off. When the baseline misses the goal, LAB suggests the
 smallest tested change that meets it. Read the answers to check the verdict.
-Expand **Other tested scale** for the third response and **Inspect layers and
-hidden components** to inspect the candidate direction before saving it.
+Expand **Other tested scale** for the third response. **Live run** follows
+extraction, prefill, token generation, judgment and restoration. **Direction
+map** becomes available after extraction. Select a stage to see its physical
+layer, pass through the loop and strongest hidden coefficients. Preview a
+scale between −2 and 2, or follow the scale the run is using. The map shows
+the change per unit of projection. Actual activation changes also depend on
+the projection of each token in the model.
 **Save direction** writes the proposed bank to your workspace on request, and
 **Open in Models** fills in the path and the suggested scale. Evaluation
 restores the original startup settings and keeps the conversation.
@@ -89,7 +95,7 @@ and saves an `.ff.direction` file under the workspace's attachments directory.
 **Open in Models** fills in its path and starting scale. The sample itself is
 held out from extraction.
 
-**Inspect layers and hidden components** shows the eight largest coefficients by absolute
+**Direction map** shows the eight largest coefficients by absolute
 value for each execution stage, retaining the sign and zero-based hidden
 index. A repeated layer pass has its own stage. The panel describes the
 generated bank. The per-input activation change also depends on the model's

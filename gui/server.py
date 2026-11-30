@@ -38,6 +38,7 @@ import os
 import tempfile
 import json
 import queue
+import re
 import signal
 import uuid
 import socket
@@ -74,13 +75,13 @@ class AdoptedServerError(RuntimeError):
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 if __package__:
-    from .model_lab import LAB_EXPERIMENTS, LabDirectionDraft, LabExperiment, direction_inspection, goal_review_prompt, goal_verdicts
+    from .model_lab import LAB_EXPERIMENTS, LabDirectionDraft, LabExperiment, LabTrace, direction_inspection, goal_review_prompt, goal_verdicts
     from .model_launch import ModelLaunch, available_threads, cgroup_memory_budget, cpu_model_memory_error, release_model_pages, steering_supported
     from .runtime_bundle import ACTIVE_ROOT, verify as _verify_runtime, runtime_environment
     from .source_links import current_source_links, clean_source_links, clean_search_results, search_result_links
     from .workspace_upload import AttachmentTooLarge, import_direction_stream, import_document, import_document_stream
 else:
-    from model_lab import LAB_EXPERIMENTS, LabDirectionDraft, LabExperiment, direction_inspection, goal_review_prompt, goal_verdicts
+    from model_lab import LAB_EXPERIMENTS, LabDirectionDraft, LabExperiment, LabTrace, direction_inspection, goal_review_prompt, goal_verdicts
     from model_launch import ModelLaunch, available_threads, cgroup_memory_budget, cpu_model_memory_error, release_model_pages, steering_supported
     from runtime_bundle import ACTIVE_ROOT, verify as _verify_runtime, runtime_environment
     from source_links import current_source_links, clean_source_links, clean_search_results, search_result_links
@@ -806,7 +807,32 @@ class ServerManager:
                 raise ValueError("Load Inkling IQ1_S on CPU using Models to evaluate steering scales.")
             return base, launch
 
-    def capture_lab_direction(self, target: Path, contrast: Path, output: Path, models_dir: Path | None) -> None:
+    def _wait_for_lab_capture(self, process, offset, on_pair) -> int:
+        deadline = time.monotonic() + 180
+        with self._log_path.open("rb") as log:
+            log.seek(offset)
+            while True:
+                try:
+                    result = process.wait(timeout=max(0.0, min(0.75, deadline - time.monotonic())))
+                except subprocess.TimeoutExpired:
+                    if time.monotonic() >= deadline:
+                        raise
+                    result = None
+                while line := log.readline(4096):
+                    if not line.endswith(b"\n"):
+                        # The extractor may still be writing this line.
+                        if len(line) < 4096:
+                            log.seek(-len(line), os.SEEK_CUR)
+                            break
+                        continue
+                    pair = re.fullmatch(rb"Captured pair ([0-9]{1,3})/([0-9]{1,3})\r?\n", line)
+                    if pair is not None:
+                        on_pair(int(pair[1]), int(pair[2]))
+                if result is not None:
+                    return result
+
+    def capture_lab_direction(self, target: Path, contrast: Path, output: Path, models_dir: Path | None,
+                              *, on_pair=None) -> None:
         """Run the standard extractor between two launches of the same model."""
         argv = [sys.executable, "-P", "-m", "orbit.terminal.cli", "build-direction",
                 "--target-prompts", str(target), "--contrast-prompts", str(contrast),
@@ -827,6 +853,7 @@ class ServerManager:
             error = None
             try:
                 with self._log_path.open("ab") as log:
+                    offset = log.tell()
                     if self._closing.is_set():
                         raise RuntimeError("Orbit is closing.")
                     capture = subprocess.Popen(argv, cwd=_REPO_ROOT, env=env,
@@ -836,8 +863,11 @@ class ServerManager:
             except OSError as exc:
                 error = exc
         try:
-            if capture is not None and capture.wait(timeout=180) != 0:
-                error = RuntimeError("FFN extraction failed. See the Orbit server log.")
+            if capture is not None:
+                result = (self._wait_for_lab_capture(capture, offset, on_pair) if on_pair is not None
+                          else capture.wait(timeout=180))
+                if result != 0:
+                    error = RuntimeError("FFN extraction failed. See the Orbit server log.")
         except subprocess.TimeoutExpired:
             error = RuntimeError("FFN extraction exceeded the time limit.")
         finally:
@@ -929,6 +959,7 @@ class GuiState:
         self.script_lock = threading.Lock()
         self.script_approval = None
         self.lab_direction_draft: LabDirectionDraft | None = None
+        self.lab_trace: LabTrace | None = None
 
     # -- server ----------------------------------------------------------
 
@@ -1716,7 +1747,7 @@ class GuiRequestHandler(BaseHTTPRequestHandler):
             self._send_json({"error": "host not allowed"}, status=403)
             return
         path = self.path.split("?", 1)[0]
-        if path in ("/", "/index.html"):
+        if path in ("/", "/index.html", "/lab"):
             self._serve_static("index.html")
         elif path.startswith("/static/"):
             self._serve_static(path[len("/static/"):])
@@ -1759,6 +1790,12 @@ class GuiRequestHandler(BaseHTTPRequestHandler):
                     }
                     for key, experiment in LAB_EXPERIMENTS.items()
                 ]})
+        elif path == "/api/lab/progress":
+            if self._api_guard():
+                trace = self.server.state.lab_trace
+                query = urllib.parse.urlsplit(self.path).query
+                known = urllib.parse.parse_qs(query).get("bank", [None])[0]
+                self._send_json({"trace": trace.snapshot(known) if trace is not None else None})
         else:
             self._send_json({"error": "not found"}, status=404)
 
@@ -2048,16 +2085,24 @@ class GuiRequestHandler(BaseHTTPRequestHandler):
             if custom and ("directional_steering" not in props or props["directional_steering"] is not None):
                 self._send_json({"error": "Set steering to 0 in Models to run a custom prompt."}, status=409)
                 return
+            model_path = props.get("model_path")
+            model = Path(model_path) if isinstance(model_path, str) and model_path else None
             if evaluate:
                 state.lab_direction_draft = None
-                self._send_json(self._evaluate_lab_goal(state, name, experiment, prompt, goal.strip()))
+                trace = state.lab_trace = LabTrace()
+                try:
+                    result = self._evaluate_lab_goal(state, name, experiment, prompt, goal.strip(), trace, model)
+                except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired):
+                    trace.update("failed")
+                    raise
+                self._send_json(result)
             elif build:
                 with tempfile.TemporaryDirectory(prefix="orbit-lab-") as sandbox:
                     directory = Path(sandbox)
                     target, contrast = experiment.write_examples(directory)
                     output = directory / "bank.direction"
                     state.manager.capture_lab_direction(target, contrast, output, state.models_dir)
-                    inspection = direction_inspection(output)
+                    inspection = direction_inspection(output, model)
                     with output.open("rb") as stream:
                         built = import_direction_stream(state.workdir, f"{name}.ff.direction",
                                                         stream, output.stat().st_size)
@@ -2071,13 +2116,14 @@ class GuiRequestHandler(BaseHTTPRequestHandler):
                 state._context_cache = (None, None)
             state.busy.release()
 
-    def _run_lab_prompt(self, manager: ServerManager, props: dict, prompt: str) -> dict:
+    def _run_lab_prompt(self, manager: ServerManager, props: dict, prompt: str, *, on_progress=None) -> dict:
         backend = LlamaServerBackend(base_url=manager.base_url, timeout=120, thinking=False)
         if "none" in props.get("reasoning_effort_levels", []):
             backend.reasoning_effort = "none"
         runtime = ChatRuntime(backend=backend)
         start = time.monotonic()
-        result = runtime.ask_chat(prompt, temperature=0.0, max_tokens=480, on_final_delta=lambda _text: None)
+        result = runtime.ask_chat(prompt, temperature=0.0, max_tokens=480, on_final_delta=lambda _text: None,
+                                  **({"on_progress": on_progress} if on_progress is not None else {}))
         return {
             "prompt": prompt, "answer": result.content, "finish_reason": result.finish_reason,
             "elapsed": round(time.monotonic() - start, 2), "steering": props.get("directional_steering"),
@@ -2091,7 +2137,8 @@ class GuiRequestHandler(BaseHTTPRequestHandler):
             },
         }
 
-    def _evaluate_lab_goal(self, state: GuiState, name: str, experiment: LabExperiment, prompt: str, goal: str) -> dict:
+    def _evaluate_lab_goal(self, state: GuiState, name: str, experiment: LabExperiment, prompt: str, goal: str,
+                           trace: LabTrace, model: Path | None) -> dict:
         manager = state.manager
         base, original = manager.lab_selection()
         neutral = replace(original or ModelLaunch(), direction_file=None, direction_scale=None,
@@ -2107,23 +2154,41 @@ class GuiRequestHandler(BaseHTTPRequestHandler):
                 raise RuntimeError("LAB could not verify the active steering settings.")
             return props
 
+        def run(step: str, launch: ModelLaunch, message: str) -> dict:
+            trace.update(step, activity="connecting")
+            props = select(launch)
+            scale = launch.direction_scale or 0
+            trace.update(step, activity="running", scale=scale)
+
+            def progress(event):
+                trace.update(step, activity="running", scale=scale, progress=_progress_payload(event))
+
+            return self._run_lab_prompt(manager, props, message, on_progress=progress)
+
+        def capture_progress(done, total):
+            trace.update("extract", activity="normalizing" if done == total else "capturing",
+                         progress={"current": done, "total": total, "phase": "pairs"})
+
         with tempfile.TemporaryDirectory(prefix="orbit-lab-") as sandbox:
             directory = Path(sandbox)
             target, contrast = experiment.write_examples(directory)
             output = directory / "bank.direction"
-            manager.capture_lab_direction(target, contrast, output, state.models_dir)
+            manager.capture_lab_direction(target, contrast, output, state.models_dir, on_pair=capture_progress)
+            inspection = direction_inspection(output, model)
+            trace.bank = inspection
             candidates = [ModelLaunch.parse({**neutral.payload(), "direction_file": str(output), "direction_scale": scale},
                                             workdir=state.workdir, model_id=IQ1S_TRIAL_ID, accelerator="cpu")
                           for scale in experiment.trial_scales()]
             trials = []
             try:
-                trials.append(self._run_lab_prompt(manager, select(neutral), prompt))
-                for launch in candidates:
-                    trials.append(self._run_lab_prompt(manager, select(launch), prompt))
+                trials.append(run("baseline", neutral, prompt))
+                for index, launch in enumerate(candidates, 1):
+                    trials.append(run(f"trial{index}", launch, prompt))
                 if any(trial["configuration"] != trials[0]["configuration"] for trial in trials[1:]):
                     raise RuntimeError("The model configuration changed during the comparison.")
-                review = self._run_lab_prompt(manager, select(neutral), goal_review_prompt(prompt, goal, trials))
+                review = run("review", neutral, goal_review_prompt(prompt, goal, trials))
             finally:
+                trace.update("restore", activity="connecting")
                 try:
                     select(original)
                 except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as exc:
@@ -2136,13 +2201,14 @@ class GuiRequestHandler(BaseHTTPRequestHandler):
                     raise RuntimeError("Could not restore the original model settings. Load the model again.") from exc
 
             verdicts, winner = goal_verdicts(trials, review)
-            inspection = direction_inspection(output)
             recommendation = None
             if winner is not None:
                 winning_launch = candidates[winner - 1]
                 draft = LabDirectionDraft(uuid.uuid4().hex, name, winning_launch.direction_scale, winning_launch.direction_bytes)
                 state.lab_direction_draft = draft
                 recommendation = {"draft": draft.id, "scale": draft.scale}
+                trace.suggested_scale = draft.scale
+            trace.update("done")
             return {"trials": trials, "verdicts": verdicts, "inspection": inspection,
                     "recommendation": recommendation}
 

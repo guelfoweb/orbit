@@ -5,6 +5,8 @@ from heapq import nlargest
 import json
 from pathlib import Path
 from struct import unpack_from
+from time import monotonic
+from uuid import uuid4
 
 
 @dataclass(frozen=True)
@@ -128,7 +130,55 @@ def goal_verdicts(trials: list[dict], review: dict) -> tuple[list[bool | None], 
     return verdicts, winner
 
 
-def direction_inspection(path: Path) -> dict:
+class LabTrace:
+    """One bounded, read-only snapshot of a guided comparison."""
+
+    def __init__(self) -> None:
+        self.id = uuid4().hex
+        self.started = monotonic()
+        self.bank = None
+        self.suggested_scale = None
+        self.frame = {"step": "extract", "scale": None, "activity": "waiting", "elapsed": 0}
+
+    def update(self, step: str, *, activity: str = "waiting", scale: float | None = None,
+               progress: dict | None = None) -> None:
+        self.frame = {"step": step, "activity": activity, "scale": scale, "progress": progress,
+                      "elapsed": round(monotonic() - self.started, 1)}
+
+    def snapshot(self, known_bank: str | None = None) -> dict:
+        frame = self.frame
+        bank = self.bank
+        elapsed = frame["elapsed"] if frame["step"] in ("done", "failed") else monotonic() - self.started
+        return {**frame, "id": self.id, "elapsed": round(elapsed, 1), "has_bank": bank is not None,
+                "suggested_scale": self.suggested_scale,
+                "inspection": bank if known_bank != self.id else None}
+
+
+def inkling_execution_stages(model: Path, stages: int) -> list[dict]:
+    """Match the native loop graph's cache slots to physical layers and pass order."""
+    from orbit.native_llama.gguf_split import read_gguf_header
+
+    fields = ("inkling2_loop.block_count", "inkling2_loop.loop.start", "inkling2_loop.loop.end", "inkling2_loop.loop.count")
+    try:
+        metadata = read_gguf_header(model, keys=frozenset((*fields, "general.architecture"))).kv
+    except (OSError, ValueError):
+        return []
+    layers, start, end, passes = (metadata.get(key) for key in fields)
+    if (metadata.get("general.architecture") != "inkling2_loop"
+            or any(type(value) is not int for value in (layers, start, end, passes))
+            or not 0 < start < end <= layers or passes < 1
+            or stages != layers + (passes - 1) * (end - start)):
+        return []
+    order = [{"index": layer, "layer": layer, "pass": None} for layer in range(start)]
+    for pass_index in range(passes):
+        for layer in range(start, end):
+            slot = layer if pass_index == 0 else layers + (pass_index - 1) * (end - start) + layer - start
+            order.append({"index": slot, "layer": layer, "pass": pass_index + 1})
+    order.extend({"index": layer, "layer": layer, "pass": None} for layer in range(end, layers))
+    return order
+
+
+def direction_inspection(path: Path, model: Path | None = None) -> dict:
     """Summarize coefficients of a generated bank, with no inference trace."""
     from orbit.native_llama.directional_steering import SteeringDirection
 
@@ -142,4 +192,7 @@ def direction_inspection(path: Path) -> dict:
             "index": index,
             "top": [{"hidden": hidden, "coefficient": coefficient} for hidden, coefficient in top],
         })
-    return {"component": direction.component, "hidden_width": direction.width, "stages": stages}
+    order = inkling_execution_stages(model, direction.layers) if model is not None else []
+    return {"component": direction.component, "sha256": direction.sha256,
+            "hidden_width": direction.width, "stages": stages,
+            "execution_order": order}

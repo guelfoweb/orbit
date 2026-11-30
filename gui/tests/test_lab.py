@@ -7,8 +7,8 @@ import unittest
 from unittest.mock import ANY, Mock, patch
 
 import gui.server as gui
-from gui.model_lab import LAB_EXPERIMENTS, direction_inspection, goal_verdicts
-from orbit.backend.base import ChatResult
+from gui.model_lab import LAB_EXPERIMENTS, LabTrace, direction_inspection, goal_verdicts, inkling_execution_stages
+from orbit.backend.base import ChatResult, StreamProgress
 from orbit.native_llama.directional_steering import build_bank
 
 
@@ -33,6 +33,56 @@ class LabTests(unittest.TestCase):
             self.assertAlmostEqual(first["top"][1]["coefficient"], -0.6)
             self.assertEqual(second["top"][0]["hidden"], 1)
             self.assertLess(second["top"][0]["coefficient"], 0)
+
+    def test_execution_order_maps_loop_slots_to_physical_layers_and_passes(self):
+        metadata = {"general.architecture": "inkling2_loop", "inkling2_loop.block_count": 24,
+                    "inkling2_loop.loop.start": 6, "inkling2_loop.loop.end": 18,
+                    "inkling2_loop.loop.count": 3}
+        with patch("orbit.native_llama.gguf_split.read_gguf_header", return_value=SimpleNamespace(kv=metadata)):
+            stages = inkling_execution_stages(Path("iq1.gguf"), 48)
+            self.assertEqual([x["index"] for x in stages], [*range(18), *range(24, 48), *range(18, 24)])
+            self.assertEqual(stages[18], {"index": 24, "layer": 6, "pass": 2})
+            self.assertEqual(stages[41], {"index": 47, "layer": 17, "pass": 3})
+            self.assertEqual(stages[-1], {"index": 23, "layer": 23, "pass": None})
+            self.assertEqual(inkling_execution_stages(Path("wrong-shape.gguf"), 24), [])
+        self.assertEqual(inkling_execution_stages(Path("missing.gguf"), 48), [])
+
+    def test_trace_uses_latest_measurement_and_sends_the_bank_once(self):
+        trace = LabTrace()
+        self.assertFalse(trace.snapshot()["has_bank"])
+        trace.bank = {"component": "ffn_out"}
+        trace.update("trial1", activity="running", scale=1, progress={"phase": "generation", "current": 18})
+        self.assertEqual(trace.snapshot()["inspection"], trace.bank)
+        snapshot = trace.snapshot(trace.id)
+        self.assertIsNone(snapshot["inspection"])
+        self.assertTrue(snapshot["has_bank"])
+        self.assertEqual(snapshot["progress"]["current"], 18)
+        trace.suggested_scale = 2
+        trace.update("done")
+        self.assertIsNone(trace.snapshot()["scale"])
+        self.assertEqual(trace.snapshot()["suggested_scale"], 2)
+        self.assertIsNone(trace.snapshot()["progress"])
+
+    def test_capture_reports_only_new_complete_pairs(self):
+        with TemporaryDirectory() as root:
+            manager = gui.ServerManager(base_url="http://127.0.0.1:12120", manages=True)
+            manager._log_path = Path(root) / "capture.log"
+            old = b"Captured pair 9/10\n"
+            manager._log_path.write_bytes(old + b"Captured pair 1/10\nCaptured pair 2/")
+            process = Mock()
+            seen = []
+
+            def wait(**_):
+                if not seen:
+                    raise subprocess.TimeoutExpired("extract", 0.75)
+                with manager._log_path.open("ab") as log:
+                    log.write(b"10\nWrote direction\n")
+                return 0
+
+            process.wait.side_effect = wait
+            result = manager._wait_for_lab_capture(process, len(old), lambda *pair: seen.append(pair))
+            self.assertEqual(result, 0)
+            self.assertEqual(seen, [(1, 10), (2, 10)])
 
     def handler(self, experiment="toy-dialogue"):
         handler = object.__new__(gui.GuiRequestHandler)
@@ -201,7 +251,12 @@ class LabTests(unittest.TestCase):
                 manager.restart.side_effect = restart
                 manager.lab_model_props.side_effect = props
                 bank = build_bank("ffn_out", 48, 2304, [1.0] * (48 * 2304))
-                manager.capture_lab_direction.side_effect = lambda _, __, output, ___: output.write_bytes(bank)
+                def extract(_, __, output, ___, *, on_pair):
+                    on_pair(1, 10)
+                    self.assertEqual(state.lab_trace.snapshot()["progress"]["current"], 1)
+                    output.write_bytes(bank)
+
+                manager.capture_lab_direction.side_effect = extract
 
                 def disconnect():
                     nonlocal active
@@ -214,8 +269,13 @@ class LabTests(unittest.TestCase):
                 handler._read_json_body.return_value.update(expected_result=goal, prompt="Different prompt.")
                 seen = []
 
-                def run(_, current_props, prompt):
+                def run(_, current_props, prompt, *, on_progress):
                     scale = active.direction_scale or 0
+                    on_progress(StreamProgress("generation", 20, 480, 4))
+                    sample = state.lab_trace.snapshot()
+                    self.assertEqual(sample["progress"]["current"], 20)
+                    self.assertEqual(sample["scale"], scale)
+                    self.assertTrue(sample["has_bank"])
                     seen.append(scale)
                     if len(seen) <= 3:
                         self.assertEqual(prompt, LAB_EXPERIMENTS["toy-dialogue"].prompt)
@@ -237,12 +297,14 @@ class LabTests(unittest.TestCase):
                 if failure:
                     self.assertIsNone(state.lab_direction_draft)
                     self.assertEqual(handler._send_json.call_args.kwargs["status"], 500)
+                    self.assertEqual(state.lab_trace.snapshot()["step"], "failed")
                     if failure == "restore":
                         manager.disconnect_owned.assert_called_once_with()
                     else:
                         manager.disconnect_owned.assert_not_called()
                     continue
                 self.assertEqual(seen, [0, 1, 2, 0])
+                self.assertEqual(state.lab_trace.snapshot()["step"], "done")
                 result = handler._send_json.call_args.args[0]
                 self.assertEqual(len(result["inspection"]["stages"]), 48)
                 recommendation = result["recommendation"]
