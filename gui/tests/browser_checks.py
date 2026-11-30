@@ -39,6 +39,8 @@ async def check_tool_selection(browser, url):
         "exec_shell_full_command": "Terminal commands",
         "fetch_url": "Read web pages from a URL",
         "system_info": "Read system information",
+        "web_search": "Web search",
+        "read_file": "Read workspace files",
     }
 
     def status():
@@ -72,8 +74,8 @@ async def check_tool_selection(browser, url):
 
     await tools.select_option("custom")
     await expect(page.get_by_role("dialog", name="Choose tools")).to_be_visible()
-    for name in ("Terminal commands", "Read web pages from a URL", "Read system information"):
-        await page.get_by_role("checkbox", name=name, exact=name != "Terminal commands").uncheck()
+    for box in await page.get_by_role("dialog").get_by_role("checkbox").all():
+        await box.uncheck()
     apply = page.get_by_role("button", name="Use selected tools")
     await apply.click()
     await expect(page.get_by_role("status").filter(has_text="Select at least one tool")).to_be_visible()
@@ -93,16 +95,25 @@ async def check_tool_selection(browser, url):
     await tools.select_option("custom")
     await expect(page.get_by_role("checkbox", name="Read system information")).to_be_checked()
     await page.get_by_role("checkbox", name="Read system information").uncheck()
-    await page.get_by_role("checkbox", name="Terminal commands").check()
+    await expect(page.get_by_role("checkbox", name="Terminal commands")).not_to_be_checked()
+    await page.get_by_role("checkbox", name="Web search", exact=True).check()
     await apply.click()
-    await expect(attachment).to_be_visible()
     await expect(web).to_be_visible()
+    await expect(attachment).to_be_hidden()
     saved_count = len(saves)
     await web.click()
     await expect(page.locator("#prompt")).to_have_value("Search the web for ")
     assert len(saves) == saved_count
     assert saves[-1]["tools"] == "custom"
-    assert saves[-1]["selected_tools"] == ["exec_shell_full_command"]
+    assert saves[-1]["selected_tools"] == ["web_search"]
+
+    await page.get_by_role("button", name="Configure tools").click()
+    await page.get_by_role("checkbox", name="Web search", exact=True).uncheck()
+    await page.get_by_role("checkbox", name="Read workspace files").check()
+    await apply.click()
+    await expect(attachment).to_be_visible()
+    await expect(web).to_be_hidden()
+    assert saves[-1]["selected_tools"] == ["read_file"]
     await page.close()
 
 
@@ -153,6 +164,9 @@ async def main(url):
             await page.close()
         for width in (1440, 375):
             page = await browser.new_page(viewport={"width": width, "height": 800}, color_scheme="dark")
+            await page.route("**/api/status", lambda route: route.fulfill(json={
+                "connected": True, "busy": False, "settings": {"tools": "off", "think": False},
+            }))
             await page.route("**/api/history", lambda route: route.fulfill(json={
                 "messages": [{"role": "assistant", "content": LONG_REPLY}],
             }))
@@ -166,6 +180,9 @@ async def main(url):
         page = await browser.new_page(permissions=["clipboard-read", "clipboard-write"])
         path = "attachments/file-report01/Quarterly-review.docx"
         content = f"Summarize the report.\n\nAttached workspace files (relative paths):\n- {path}"
+        await page.route("**/api/status", lambda route: route.fulfill(json={
+            "connected": True, "busy": False, "settings": {"tools": "off", "think": False},
+        }))
         await page.route("**/api/history", lambda route: route.fulfill(json={
             "messages": [{"role": "user", "content": content}],
         }))

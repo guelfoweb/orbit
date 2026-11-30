@@ -345,12 +345,14 @@ def _run_one_shot(
                 on_model_step=record_model_step,
             )
         else:
+            allowed_tools = allowed_tool_names_for_spec(tools)
             result = runtime.ask_auto(
                 prompt,
                 temperature=temperature,
                 max_tokens=max_tokens,
                 workdir=workdir,
-                allowed_tool_names=allowed_tool_names_for_spec(tools),
+                allowed_tool_names=allowed_tools,
+                allow_workspace_media=allowed_tools is None or "exec_shell_full_command" in allowed_tools,
                 on_final_delta=renderer.write,
                 on_progress=renderer.progress,
                 on_model_step=record_model_step,

@@ -316,12 +316,14 @@ class Repl:
                     on_phase_start=lambda phase: self._record_phase_start(renderer, phase),
                 )
             elif tools_are_enabled(self.tools_mode or "off"):
+                allowed_tools = allowed_tool_names_for_spec(self.tools_mode or "off")
                 result = self.runtime.ask_auto(
                     prompt,
                     temperature=self.config.temperature,
                     max_tokens=self.config.max_tokens,
                     workdir=self.config.workdir,
-                    allowed_tool_names=allowed_tool_names_for_spec(self.tools_mode or "off"),
+                    allowed_tool_names=allowed_tools,
+                    allow_workspace_media=allowed_tools is None or "exec_shell_full_command" in allowed_tools,
                     on_final_delta=renderer.write,
                     on_progress=renderer.progress,
                     on_tool_call=lambda name, args: renderer.event(

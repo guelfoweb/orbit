@@ -253,9 +253,12 @@ class GuiCompatibilityTests(unittest.TestCase):
         self.assertEqual(settings.as_payload()["selected_tools"], ["fetch_url", "system_info"])
         self.assertEqual(settings.restrict_tools(("system_info", "write_artifact")), ("system_info",))
         self.assertFalse(settings.can_attach_files)
-        self.assertTrue(gui._parse_settings({
+        self.assertFalse(gui._parse_settings({
             "tools": "custom", "selected_tools": ["exec_shell_full_command"],
         }).can_attach_files)
+        scoped = gui._parse_settings({"tools": "custom", "selected_tools": ["read_file", "web_search"]})
+        self.assertTrue(scoped.can_attach_files)
+        self.assertEqual(scoped.restrict_tools(("exec_shell_full_command",)), ("web_search", "read_file"))
 
     def test_custom_selection_limits_the_native_catalog_and_dispatch(self):
         from orbit.backend import ChatResult

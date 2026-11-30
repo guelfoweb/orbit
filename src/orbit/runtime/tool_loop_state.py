@@ -7,6 +7,7 @@ from orbit.runtime.tool_calls import tool_call_signature
 
 SHELL_FULL_ROUND_LIMIT = 8
 DEFAULT_TOOL_ROUND_LIMIT = 1
+INDEPENDENT_READ_ROUND_LIMIT = 3
 
 EVIDENCE_UNRESOLVED = "unresolved"
 EVIDENCE_METADATA_ONLY = "metadata_only"
@@ -197,6 +198,8 @@ class ToolLoopState:
     def round_limit(self) -> int:
         if "exec_shell_full_command" in self.allowed_tool_names:
             return SHELL_FULL_ROUND_LIMIT
+        if {"web_search", "read_file"}.intersection(self.allowed_tool_names):
+            return INDEPENDENT_READ_ROUND_LIMIT
         return DEFAULT_TOOL_ROUND_LIMIT
 
     def increment_round(self) -> None:

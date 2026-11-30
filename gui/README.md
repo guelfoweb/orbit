@@ -57,10 +57,14 @@ tools**. Reopen the list with **Configure tools**. **Off** hides attachment and
 web search actions. The custom selection stays available when you switch modes
 or refresh the browser.
 
-**Terminal commands** can read or edit workspace files, run shell commands and
-perform a web search. It enables the attachment and web search actions.
-**Read web pages from a URL** can fetch a page from its address. Folder listings,
-system information and text file creation can each be enabled separately.
+Choose **Web search** for searches by query or **Read workspace files** to attach
+and read local text, PDF and DOCX files. These are independent in Custom and
+work with **Terminal commands** disabled. **Read web pages from a URL** grants
+page fetching separately from search. **Terminal commands** can still run shell
+commands with file and network access when enabled.
+
+From the terminal, use `orbit --tools web_search,read_file` for the equivalent
+selection or add `fetch_url` to allow opening web pages.
 
 ## Documents
 

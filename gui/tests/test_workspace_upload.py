@@ -37,7 +37,8 @@ class WorkspaceUploadTests(unittest.TestCase):
 
             payload = {"name": "notes.txt", "content": base64.b64encode(b"demo").decode()}
             try:
-                for settings in ({"tools": "off"}, {"tools": "custom", "selected_tools": ["fetch_url"]}):
+                for settings in ({"tools": "off"}, {"tools": "custom", "selected_tools": ["web_search"]},
+                                 {"tools": "custom", "selected_tools": ["exec_shell_full_command"]}):
                     with post("/api/settings", settings) as response:
                         current = json.load(response)["settings"]
                     self.assertEqual(current["tools"], settings["tools"])
@@ -46,7 +47,7 @@ class WorkspaceUploadTests(unittest.TestCase):
                         post("/api/attachments", payload)
                     self.assertEqual(error.exception.code, 403)
                     self.assertFalse((root / "attachments").exists())
-                with post("/api/settings", {"tools": "custom", "selected_tools": ["exec_shell_full_command"]}):
+                with post("/api/settings", {"tools": "custom", "selected_tools": ["read_file"]}):
                     pass
                 with post("/api/attachments", payload) as response:
                     document = json.load(response)["attachment"]

@@ -30,7 +30,8 @@ class ToolTests(unittest.TestCase):
         self.assertEqual([item["function"]["name"] for item in definitions], list(default_names))
 
     def test_tool_definitions_respect_allowed_names(self) -> None:
-        self.assertEqual(tool_definitions(("read_file",)), [])
+        scoped = tool_definitions(("web_search", "read_file"))
+        self.assertEqual([item["function"]["name"] for item in scoped], ["web_search", "read_file"])
         self.assertEqual(len(tool_definitions(("exec_shell_full_command",))), 1)
         self.assertEqual(len(tool_definitions(("fetch_url",))), 1)
         self.assertEqual(len(tool_definitions(("list_directory",))), 1)
@@ -40,9 +41,9 @@ class ToolTests(unittest.TestCase):
 
     def test_unknown_tool_fails_clearly(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            result = execute_tool("read_file", {"path": "note.txt"}, workdir=Path(tmp))
+            result = execute_tool("missing_tool", {"path": "note.txt"}, workdir=Path(tmp))
 
-        self.assertEqual(result.content, "error: unknown tool: read_file")
+        self.assertEqual(result.content, "error: unknown tool: missing_tool")
 
     def test_exec_shell_full_runs_command(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

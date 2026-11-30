@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Protocol
 
+from orbit.runtime.document_tool import WORKSPACE_READ_MARKER
 from orbit.runtime.shell_guardrails import (
     validate_shell_full_contract,
     validate_tool_no_mutation_policy,
@@ -14,7 +15,7 @@ from orbit.runtime.tool_contract import (
     validate_canonical_tool_call,
 )
 from orbit.runtime.tool_arguments import parse_tool_arguments
-from orbit.runtime.tools import ToolResult, execute_tool, tool_definitions
+from orbit.runtime.tools import INDEPENDENT_TOOL_NAMES, RUNTIME_TOOL_NAMES, ToolResult, execute_tool, tool_definitions
 from orbit.runtime.web import fetch_url_result_status
 from orbit.tool_contract_config import resolve_tool_call_canonical_gate
 
@@ -70,7 +71,7 @@ class HybridToolExecutor:
         gate = resolve_tool_call_canonical_gate()
         canonical_validated = False
         decision = canonical_decision
-        if decision is None and gate.enabled:
+        if decision is None and (gate.enabled or name in INDEPENDENT_TOOL_NAMES):
             decision = validate_canonical_tool_call(
                 name,
                 arguments,
@@ -102,7 +103,7 @@ class HybridToolExecutor:
                 "rejected_permission",
                 "tool_not_enabled",
             )
-        if name not in {"exec_shell_full_command", "fetch_url", "list_directory", "system_info", "write_artifact", "verify_artifact"}:
+        if name not in RUNTIME_TOOL_NAMES:
             return ToolExecution(
                 ToolResult(name=name, content=f"error: unknown tool: {name}"),
                 "orbit",
@@ -162,6 +163,8 @@ class HybridToolExecutor:
 
 
 def _tool_result_is_error(name: str, content: str) -> bool:
+    if name == "read_file":
+        return not content.startswith(WORKSPACE_READ_MARKER + "\n")
     if content.startswith("error:") or "\nerror:" in content:
         return True
     if content.startswith("shell_command_failed: true"):

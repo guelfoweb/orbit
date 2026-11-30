@@ -87,7 +87,7 @@ from orbit.runtime.tool_loop_state import (
     ToolTurnState,
 )
 from orbit.runtime.tool_message import assistant_tool_call_message, tool_result_message
-from orbit.runtime.tools import ToolResult, default_tool_names
+from orbit.runtime.tools import INDEPENDENT_TOOL_NAMES, RUNTIME_TOOL_NAMES, ToolResult, default_tool_names
 from orbit.runtime.turn_trace import ModelPhaseStart, ModelStepMetrics
 from orbit.runtime.web import fetch_url_result_error, fetch_url_result_has_text, fetch_url_result_status
 from orbit.tool_contract_config import resolve_tool_call_canonical_gate
@@ -155,10 +155,13 @@ def run_tool_loop(
     )
     repair = turn.repair_state
     shell_full_enabled = "exec_shell_full_command" in allowed_tool_names
+    independent_enabled = bool(set(allowed_tool_names).intersection(INDEPENDENT_TOOL_NAMES))
     direct_content_required = requires_direct_content_evidence(user_prompt)
     url_content_required = requires_url_content_evidence(user_prompt)
     capability_context = local_capabilities.format_prompt_summary() if local_capabilities is not None else None
-    suppress_tool_delta = (lambda _delta: None) if on_final_delta is not None and shell_full_enabled else None
+    suppress_tool_delta = (
+        (lambda _delta: None) if on_final_delta is not None and (shell_full_enabled or independent_enabled) else None
+    )
     terminal_attempt_ids: set[str] = set()
     canonical_decisions: dict[str, CanonicalToolDecision] = {}
     artifact_verification_required = False
@@ -192,7 +195,9 @@ def run_tool_loop(
     def observe_native_web_lookup(
         tool_call: dict[str, object], execution: ToolExecution,
     ) -> tuple[str, str] | None:
-        if not allow_native_auto_followup or turn.requested_user_url:
+        if turn.requested_user_url or (
+            not allow_native_auto_followup and execution.result.name != "web_search"
+        ):
             return None
         target = _web_call_target(tool_call)
         if target is None:
@@ -202,7 +207,7 @@ def run_tool_loop(
 
     def can_offer_native_followup() -> bool:
         return (
-            allow_native_auto_followup and canonical_gate_enabled and shell_full_enabled
+            allow_native_auto_followup and canonical_gate_enabled and (shell_full_enabled or independent_enabled)
             and post_tool_final_reuse_enabled and max_loops > 1
             and not repair.shell_error_final_pending and not has_pending_internal_request()
         )
@@ -1203,7 +1208,7 @@ def run_tool_loop(
             suppress_tool_delta
             if artifact_verification_round
             or (
-                shell_full_enabled
+                (shell_full_enabled or independent_enabled)
                 and (state.tool_rounds > 0 or repair.contract_retry_pending)
             )
             else on_final_delta
@@ -1695,7 +1700,7 @@ def run_tool_loop(
                 runtime.completion_guard_failures += 1
             if executing_minimal_patch_guard:
                 runtime.minimal_patch_guard_failures += 1
-            if state.tool_rounds > 0 and shell_full_enabled:
+            if state.tool_rounds > 0 and (shell_full_enabled or auto_followup):
                 if (
                     url_content_required
                     and turn.requested_user_url
@@ -1950,6 +1955,12 @@ def run_tool_loop(
                     return web_evidence_unavailable()
                 offer_auto_followup = True
                 continue
+            if (tool_result.name == "read_file" and execution.terminal_outcome == "executed"
+                    and can_offer_native_followup() and not state.round_limit_reached()
+                    and loop_index < max_loops
+                    and "\ncoverage: partial\n" in tool_result.content.split("\ncontent:\n", 1)[0]):
+                offer_auto_followup = True
+                continue
             if artifact_finalization_required:
                 turn.mark_finalizable()
                 return answer_from_tool_results(
@@ -2046,13 +2057,7 @@ def _is_exact_canonical_tool_call(tool_call: dict[str, object]) -> bool:
     function = tool_call.get("function")
     if not isinstance(function, dict):
         return False
-    return function.get("name") in {
-        "exec_shell_full_command",
-        "fetch_url",
-        "list_directory",
-        "system_info",
-        ARTIFACT_TOOL_NAME,
-    }
+    return function.get("name") in RUNTIME_TOOL_NAMES and function.get("name") != ARTIFACT_VERIFY_TOOL_NAME
 
 
 def _tool_call_max_tokens(
@@ -2074,7 +2079,7 @@ def _is_empty_final_response(result: ChatResult) -> bool:
 
 
 def _is_empty_web_search_result(tool_result) -> bool:
-    if getattr(tool_result, "name", None) != "exec_shell_full_command":
+    if getattr(tool_result, "name", None) not in {"exec_shell_full_command", "web_search"}:
         return False
     content = getattr(tool_result, "content", None)
     if not isinstance(content, str):
@@ -2128,6 +2133,11 @@ def _shell_command_from_tool_call(tool_call: dict[str, object]) -> str | None:
 def _web_call_target(tool_call: dict[str, object]) -> tuple[str, str] | None:
     function = tool_call.get("function")
     if not isinstance(function, dict):
+        return None
+    if function.get("name") == "web_search":
+        query = parse_tool_arguments_or_empty(function.get("arguments")).get("query")
+        if isinstance(query, str) and query.strip():
+            return "search", " ".join(query.split()).casefold()
         return None
     if function.get("name") == "fetch_url":
         url = parse_tool_arguments_or_empty(function.get("arguments")).get("url")

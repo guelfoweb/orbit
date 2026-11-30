@@ -10,9 +10,10 @@ let reasoningRequired=false, backendThinking=false, effortSupported=false, setti
 let uploads=[], uploading=false, panelEpoch=0, recentEpoch=0, recentStamp=null;
 let toolChoices = {};
 const busy = () => localBusy || remoteBusy || switching || settingsSaving || uploading;
-const terminalSelected = () => els.tools.value === "custom" &&
-  confirmedSettings?.selected_tools?.includes("exec_shell_full_command");
-const documentTools = () => ["on","terminal"].includes(els.tools.value) || terminalSelected();
+const toolEnabled = name => ["on","terminal"].includes(els.tools.value) ||
+  (els.tools.value === "custom" && confirmedSettings?.selected_tools?.includes(name));
+const documentTools = () => toolEnabled("read_file");
+const searchTools = () => toolEnabled("web_search");
 const esc = value => String(value ?? "").replaceAll("&","&amp;").replaceAll("<","&lt;").replaceAll(">","&gt;").replaceAll('"',"&quot;").replaceAll("'","&#39;");
 async function api(path, body) {
   const res = await fetch(path, {method:body === undefined ? "GET":"POST",headers:{...GUI_HEADER,...(body === undefined ? {}:{"Content-Type":"application/json"})},body:body === undefined ? undefined:JSON.stringify(body)});
@@ -39,10 +40,12 @@ function syncControls() {
   els.send.classList.toggle("hidden",generating);
   els.stop.classList.toggle("hidden",!generating);
   for (const el of [els.reset,els.tools,els.compactBtn,$("configure-tools")]) el.disabled = locked;
-  const workspaceTools = documentTools();
-  for (const id of ["attach-btn","document-action","web-btn","research-action"]) {
-    $(id).hidden = !workspaceTools;
-    $(id).disabled = locked || !workspaceTools;
+  for (const [enabled, ids] of [[documentTools(), ["attach-btn", "document-action"]],
+      [searchTools(), ["web-btn", "research-action"]]]) {
+    for (const id of ids) {
+      $(id).hidden = !enabled;
+      $(id).disabled = locked || !enabled;
+    }
   }
   $("configure-tools").hidden = els.tools.value !== "custom";
   els.tools.querySelector('[value="custom"]').disabled = !Object.keys(toolChoices).length;
@@ -542,7 +545,7 @@ function showToolSelection() {
   const choices = Object.entries(toolChoices).map(([id,label]) => `
     <label class="tool-choice">
       <input type="checkbox" name="tool" data-action-lock value="${esc(id)}"${selected.has(id) ? " checked" : ""}>
-      <span>${esc(label)}${id === "exec_shell_full_command" ? '<small>Terminal handles attachments and web search and can run shell commands.</small>' : ""}</span>
+      <span>${esc(label)}${id === "exec_shell_full_command" ? '<small>Run shell commands with file and network access.</small>' : ""}</span>
     </label>`).join("");
   openPanel("Choose tools", `
     <form id="tool-selection-form" class="tool-selection">
@@ -585,7 +588,7 @@ function setUploads(files) {
   if (files.length) {
     const hint=addNode("attachment-help",tray);
     hint.id="attachment-help";
-    hint.textContent="Enable the Terminal tool to read the attached files.";
+    hint.textContent="Enable Read workspace files to use the attached files.";
   }
   tray.classList.toggle("hidden",!files.length);
   syncControls();
@@ -608,7 +611,7 @@ async function attachFiles(files) {
   els.prompt.focus();
 }
 function draftResearch() {
-  if (busy() || !documentTools()) return;
+  if (busy() || !searchTools()) return;
   const existing=els.prompt.value.trim();
   const starter="Search the web for";
   if(existing.toLowerCase()===starter.toLowerCase()) els.prompt.value=starter+" ";

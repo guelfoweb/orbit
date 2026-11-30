@@ -141,7 +141,7 @@ class FullDocumentTests(unittest.TestCase):
                 "write_artifact",
             ],
         )
-        self.assertEqual(tool_definitions(("read_file",)), [])
+        self.assertNotIn("read_file", names)
         self.assertNotIn("verify_artifact", names)
 
     def test_corrupted_snapshot_fails_closed(self) -> None:

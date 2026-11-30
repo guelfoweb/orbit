@@ -64,6 +64,7 @@ def tools_text(current: ToolSpec | None = None) -> str:
             "Use:",
             "  /tools off = chat only",
             "  /tools on  = unrestricted local shell for files, web, edits, system, and automation",
+            "  /tools web_search,read_file = enable only the named tools",
             "  /tools status = show detected local document capabilities",
             "  /tools refresh = refresh detected local document capabilities",
         ]

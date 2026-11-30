@@ -97,7 +97,7 @@ from orbit.reasoning import parse_reasoning_effort  # noqa: E402
 from orbit.backend.base import RecoverableBackendError, StreamConsumerAbort  # noqa: E402
 from orbit.backend.llama_server import LlamaServerBackend  # noqa: E402
 from orbit.runtime import ChatRuntime  # noqa: E402
-from orbit.terminal.tool_mode import DEFAULT_ON_TOOL_NAMES, allowed_tool_names_for_spec  # noqa: E402
+from orbit.terminal.tool_mode import allowed_tool_names_for_spec  # noqa: E402
 from orbit.runtime.context_manager import ContextAdmissionError  # noqa: E402
 from orbit.runtime.evidence import EvidenceStore  # noqa: E402
 from orbit.runtime.sessions import SessionStore  # noqa: E402
@@ -225,12 +225,18 @@ def terminal_scope_supported(props):
 
 
 _CUSTOM_TOOLS_SUPPORTED = "allow_workspace_media" in inspect.signature(ChatRuntime.ask_auto).parameters
-TOOL_CHOICES = {
+_TOOL_LABELS = {
     "exec_shell_full_command": "Terminal commands",
     "fetch_url": "Read web pages from a URL",
     "list_directory": "List folders",
     "system_info": "Read system information",
     "write_artifact": "Create text files",
+    "web_search": "Web search",
+    "read_file": "Read workspace files",
+}
+TOOL_CHOICES = {
+    definition["function"]["name"]: _TOOL_LABELS[definition["function"]["name"]]
+    for definition in tool_definitions(tuple(_TOOL_LABELS))
 }
 
 
@@ -250,13 +256,16 @@ class GuiSettings:
     @property
     def can_attach_files(self) -> bool:
         return self.tools in {"on", "terminal"} or (
-            self.tools == "custom" and "exec_shell_full_command" in self.selected_tools
+            self.tools == "custom" and "read_file" in self.selected_tools
         )
 
     def restrict_tools(self, available: tuple[str, ...] | None) -> tuple[str, ...] | None:
         if self.tools != "custom":
             return available
-        return tuple(tool for tool in self.selected_tools if available is None or tool in available)
+        return tuple(
+            tool for tool in self.selected_tools
+            if available is None or tool in available or tool in {"web_search", "read_file"}
+        )
 
     def as_payload(self) -> dict[str, Any]:
         return {
@@ -1649,7 +1658,7 @@ class GuiRequestHandler(BaseHTTPRequestHandler):
                 return
             try:
                 if not direction_upload and not state.settings.can_attach_files:
-                    self._send_json({"error": "Enable the Terminal tool to attach files."}, status=403)
+                    self._send_json({"error": "Enable Read workspace files to attach files."}, status=403)
                     return
                 if binary_upload:
                     lengths = self.headers.get_all("Content-Length", [])
@@ -2005,8 +2014,7 @@ def _parse_settings(payload: dict[str, Any]) -> GuiSettings:
         raise ValueError("tools must be 'on', 'off', 'custom', 'script' or 'terminal'")
     selected = payload.get("selected_tools", [])
     if (not isinstance(selected, list) or len(selected) > len(TOOL_CHOICES)
-            or any(not isinstance(tool, str) or tool not in TOOL_CHOICES or tool not in DEFAULT_ON_TOOL_NAMES
-                   for tool in selected)
+            or any(not isinstance(tool, str) or tool not in TOOL_CHOICES for tool in selected)
             or len(set(selected)) != len(selected)):
         raise ValueError("selected_tools must contain unique supported tool names.")
     if tools == "custom":
@@ -2031,7 +2039,7 @@ def _parse_settings(payload: dict[str, Any]) -> GuiSettings:
     return GuiSettings(
         reasoning_effort=effort,
         tools=tools,
-        selected_tools=tuple(tool for tool in DEFAULT_ON_TOOL_NAMES if tool in selected),
+        selected_tools=tuple(tool for tool in TOOL_CHOICES if tool in selected),
         think=False if effort is not None else think,
         max_tokens=max_tokens,
         temperature=float(temperature),

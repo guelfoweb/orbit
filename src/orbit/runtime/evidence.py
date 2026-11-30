@@ -12,6 +12,7 @@ import uuid
 from pathlib import Path
 from urllib.parse import urlparse
 
+from orbit.runtime.document_tool import WORKSPACE_READ_MARKER
 from orbit.runtime.sessions import DEFAULT_SESSION_ROOT, SessionStore
 
 
@@ -281,7 +282,10 @@ def build_evidence_record(
     digest = hashlib.sha256(content.encode("utf-8")).hexdigest()
     evidence_id = f"ev_{uuid.uuid4().hex[:12]}_{digest[:16]}"
     kind = _classify_kind(tool_name, content, metadata, produced_by_phase)
-    status = _status_for(kind, content, metadata)
+    if tool_name == "read_file":
+        status = "ok" if content.startswith(WORKSPACE_READ_MARKER + "\n") else "error"
+    else:
+        status = _status_for(kind, content, metadata)
     enriched = _enriched_metadata(kind, content, metadata)
     raw_ref = f"{RAW_REF_PREFIX}{evidence_id}"
     raw_lines = len(content.splitlines())
@@ -774,7 +778,7 @@ def _classify_kind(
         or "file_display_result: true" in content
     ):
         return "read"
-    if "web_search_results: true" in content or "orbit-web-search" in command:
+    if tool_name == "web_search" or "web_search_results: true" in content or "orbit-web-search" in command:
         return "web_search"
     if (
         tool_name == "fetch_url"
@@ -812,12 +816,14 @@ def _status_for(kind: str, content: str, metadata: dict[str, object]) -> str:
 
 def _enriched_metadata(kind: str, content: str, metadata: dict[str, object]) -> dict[str, object]:
     enriched = dict(metadata)
+    workspace_read = kind == "read" and content.startswith(WORKSPACE_READ_MARKER + "\n")
     if kind == "web_search":
         enriched.update(_web_metadata(content, metadata))
-    elif kind in {"read", "shell", "grep_search", "unknown"}:
+    elif kind in {"read", "shell", "grep_search", "unknown"} and not workspace_read:
         enriched.update(_shell_metadata(content))
     if kind == "read":
-        enriched.update(_document_metadata(content))
+        header = content.split("\ncontent:\n", 1)[0] if workspace_read else content
+        enriched.update(_document_metadata(header))
     if kind == "artifact":
         enriched.update(_artifact_metadata(content))
     if kind == "artifact_error":

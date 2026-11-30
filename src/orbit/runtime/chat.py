@@ -102,7 +102,7 @@ from orbit.runtime.tool_result_compaction import (
     compact_tool_results,
     persistent_messages as persistent_tool_result_messages,
 )
-from orbit.runtime.tools import ToolResult
+from orbit.runtime.tools import INDEPENDENT_TOOL_NAMES, ToolResult
 from orbit.runtime.turn_trace import ModelPhaseStart, ModelStepMetrics
 from orbit.tool_contract_config import resolve_tool_call_canonical_gate
 
@@ -631,13 +631,25 @@ class ChatRuntime:
                 if on_final_delta is not None:
                     on_final_delta(first.content)
             return self._remember_visible_result_streamed(_visible_delta, _delta_sink, first)
+        independent_tools = tuple(name for name in INDEPENDENT_TOOL_NAMES if name in (allowed_tool_names or ()))
         command_max_tokens = reasoning_decision_budget(
-            resolve_max_tokens("route", max_tokens), self.backend,
+            resolve_max_tokens("route_scoped" if independent_tools else "route", max_tokens), self.backend,
         )
         streamed_final_retry = False
         retried_empty_final = False
         route_abort_reason: str | None = None
-        command_messages = self._route_messages()
+        scoped_route_guidance = []
+        if independent_tools:
+            instructions = {
+                "web_search": 'For a web search return {"tool":"web_search","arguments":{"query":"search terms"}}.',
+                "read_file": 'To read text, PDF or DOCX return {"tool":"read_file","arguments":{"path":"exact workspace path"}}.',
+            }
+            scope = ", ".join(allowed_tool_names)
+            scoped_route_guidance = [{"role": "system", "content": (
+                "Use only these enabled tools: " + scope + ". "
+                + " ".join(instructions[name] for name in independent_tools)
+            )}]
+        command_messages = [*self._route_messages(), *scoped_route_guidance]
         with self._temporary_backend_thinking(False):
             if on_phase_start:
                 on_phase_start(ModelPhaseStart("route", streamed=False, attempt=1, reason="tool_decision"))
@@ -651,7 +663,7 @@ class ChatRuntime:
                             command_messages,
                             temperature=temperature,
                             max_tokens=command_max_tokens,
-                            on_delta=route_stream_filter.write,
+                            on_delta=(lambda _text: None) if independent_tools else route_stream_filter.write,
                             on_progress=on_progress,
                         )
                     except _RouteNotCommandAbort as exc:
@@ -669,8 +681,8 @@ class ChatRuntime:
                         )
         if on_model_step:
             on_model_step(ModelStepMetrics.from_result(loop=1, result=first, phase="route"))
-        content_admission = admit_route_content(first.content)
-        decision = (parse_command_decision_from_tool_calls(first.tool_calls)
+        content_admission = admit_route_content(first.content, independent_tools=independent_tools)
+        decision = (parse_command_decision_from_tool_calls(first.tool_calls, independent_tools=independent_tools)
                     or (content_admission.decision if content_admission is not None else None))
         route_outcome_emitted = False
         if decision is not None:
@@ -704,7 +716,7 @@ class ChatRuntime:
                         explicit_web_search=explicit_web_search,
                         file_content_evidence=file_content_evidence,
                     )
-                    route_retry_messages = self._with_route_evidence_context(route_retry_messages)
+                    route_retry_messages = [*self._with_route_evidence_context(route_retry_messages), *scoped_route_guidance]
                     if on_phase_start:
                         on_phase_start(
                             ModelPhaseStart(
@@ -732,8 +744,8 @@ class ChatRuntime:
                             )
                 if on_model_step:
                     on_model_step(ModelStepMetrics.from_result(loop=2, result=route_retry, phase="route_retry"))
-                retry_admission = admit_route_content(route_retry.content)
-                retry_decision = (parse_command_decision_from_tool_calls(route_retry.tool_calls)
+                retry_admission = admit_route_content(route_retry.content, independent_tools=independent_tools)
+                retry_decision = (parse_command_decision_from_tool_calls(route_retry.tool_calls, independent_tools=independent_tools)
                                   or (retry_admission.decision if retry_admission is not None else None))
                 if retry_decision is not None:
                     _emit_route_outcome_for_result(route_retry, decision=retry_decision, outcome=_route_parsed_outcome(retry_decision))
@@ -863,6 +875,12 @@ class ChatRuntime:
                     on_final_delta(first.content)
                 return self._remember_visible_result_streamed(_visible_delta, _delta_sink, first)
         if decision.route == ToolRoute.ANALYSIS and decision.artifact:
+            if allowed_tool_names is not None and "exec_shell_full_command" not in allowed_tool_names:
+                result = _unsupported_tool_mode_result(first)
+                self.messages.append({"role": "assistant", "content": result.content})
+                if on_final_delta:
+                    on_final_delta(result.content)
+                return self._remember_visible_result_streamed(_visible_delta, _delta_sink, result)
             # Reported, not acted on: opening a session is the caller's job,
             # and running a filesystem tool first would both answer the wrong
             # question and spend a model call the analysis step needs.
@@ -989,14 +1007,25 @@ class ChatRuntime:
                              after_tool=False, web_recovery=False):
         messages = with_chat_system_prompt(self.messages)
         messages[0]["content"] = native_auto.SYSTEM_PROMPT
-        if any(tool["function"]["name"] == "exec_shell_full_command" for tool in tools):
+        names = {tool["function"]["name"] for tool in tools}
+        if "exec_shell_full_command" in names and "read_file" not in names:
             messages.insert(1, {"role": "system", "content": native_auto.FILE_ACCESS_PROMPT})
+        if names.intersection(INDEPENDENT_TOOL_NAMES):
+            guidance = "Use only advertised tools. "
+            if "read_file" in names:
+                guidance += "Read named or attached files with read_file. "
+            if "web_search" in names:
+                guidance += "Use web_search for searches by query. "
+            messages.insert(1, {"role": "system", "content": guidance.strip()})
         if web_recovery and messages[-1].get("role") == "tool":
             messages[-1]["content"] = "The web lookup returned no usable evidence."
         else:
             native_auto.restore_latest_observation(messages, self.evidence_store)
         if after_tool:
-            instruction = native_auto.WEB_RECOVERY_PROMPT if web_recovery else native_auto.FOLLOWUP_PROMPT
+            instruction = native_auto.FOLLOWUP_PROMPT
+            if web_recovery:
+                instruction = (native_auto.SCOPED_WEB_RECOVERY_PROMPT if "web_search" in names
+                               else native_auto.WEB_RECOVERY_PROMPT)
             messages.append({"role": "system", "content": instruction})
         elif any(message.get("role") == "assistant" and message.get("content")
                  for message in messages[:-1]):
