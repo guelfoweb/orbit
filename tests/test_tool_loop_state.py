@@ -22,7 +22,7 @@ from orbit.runtime import tool_loop
 
 class ToolLoopStateTests(unittest.TestCase):
     def test_default_round_limit_is_one(self) -> None:
-        state = ToolLoopState(("read_file",))
+        state = ToolLoopState(("list_directory",))
 
         self.assertEqual(state.round_limit, 1)
         self.assertFalse(state.round_limit_reached())

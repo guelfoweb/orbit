@@ -7,7 +7,7 @@ from xml.etree import ElementTree
 from zipfile import BadZipFile, ZipFile
 from zlib import error as CompressionError
 
-from .file_tools import _read_stable_regular_file
+from .file_tools import StableTextSnapshot, _read_stable_regular_file
 
 
 MAX_DOCX_BYTES = 32 * 1024 * 1024
@@ -65,7 +65,7 @@ class _WordBody:
         return "\n".join(self.paragraphs)
 
 
-def read_docx_text(path: str, *, workdir: Path, edge: str | None = None, lines: int = 0) -> str:
+def load_docx_text(path: str, *, workdir: Path) -> tuple[StableTextSnapshot, str] | str:
     snapshot = _read_stable_regular_file(path, workdir=workdir, max_bytes=MAX_DOCX_BYTES)
     if isinstance(snapshot, str):
         return snapshot
@@ -87,6 +87,14 @@ def read_docx_text(path: str, *, workdir: Path, edge: str | None = None, lines: 
 
     if not text:
         return "error: no main-body text extracted from DOCX"
+    return snapshot, text
+
+
+def read_docx_text(path: str, *, workdir: Path, edge: str | None = None, lines: int = 0) -> str:
+    loaded = load_docx_text(path, workdir=workdir)
+    if isinstance(loaded, str):
+        return loaded
+    snapshot, text = loaded
     contents = text.splitlines()
     if edge == "start":
         selected = "\n".join(contents[:lines])

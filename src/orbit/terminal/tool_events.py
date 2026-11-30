@@ -46,6 +46,15 @@ def format_tool_call_event(name: str, args: str) -> str:
         url = _url_from_args(args)
         if url:
             return f"› Web  {_normalize_inline(url)}"
+    if name in {"web_search", "read_file"}:
+        try:
+            parsed = json.loads(args)
+        except (TypeError, ValueError):
+            parsed = {}
+        label, field = ("Search", "query") if name == "web_search" else ("Read", "path")
+        value = parsed.get(field) if isinstance(parsed, dict) else None
+        if isinstance(value, str) and value:
+            return f"› {label}  {_normalize_inline(value)}"
     if name == "list_directory":
         path, recursive = _list_directory_from_args(args)
         if path:

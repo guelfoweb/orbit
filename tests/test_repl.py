@@ -1023,15 +1023,13 @@ class ReplTests(unittest.TestCase):
         self.assertEqual(repl.tools_mode, "off")
         self.assertEqual(
             repl._handle_tools_command("/tools bad"),
-            "error: usage: /tools [off|on|status|refresh]",
+            "error: usage: /tools [off|on|tool[,tool...]|status|refresh]",
         )
-        self.assertEqual(
-            repl._handle_tools_command("/tools read_file"),
-            "error: usage: /tools [off|on|status|refresh]",
-        )
+        self.assertEqual(repl._handle_tools_command("/tools read_file"), "tools: read_file")
+        self.assertEqual(repl.tools_mode, "read_file")
         self.assertEqual(
             repl._handle_tools_command("/tools time"),
-            "error: usage: /tools [off|on|status|refresh]",
+            "error: usage: /tools [off|on|tool[,tool...]|status|refresh]",
         )
 
     def test_tools_status_and_refresh_show_local_capabilities(self) -> None:

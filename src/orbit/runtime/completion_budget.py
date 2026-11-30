@@ -8,6 +8,7 @@ DEFAULT_MAX_TOKENS = 256
 REQUIRED_REASONING_RESERVE_TOKENS = 1024
 
 ROUTE_MAX_TOKENS = 64
+SCOPED_ROUTE_MAX_TOKENS = 512
 TOOL_CALL_MAX_TOKENS = 96
 FILE_RECOVERY_TOOL_CALL_MAX_TOKENS = 64
 CHAT_DEFAULT_MAX_TOKENS = 192
@@ -60,6 +61,8 @@ def resolve_max_tokens(
 
     if kind == "route":
         return _internal(requested, ROUTE_MAX_TOKENS)
+    if kind == "route_scoped":
+        return _internal(requested, SCOPED_ROUTE_MAX_TOKENS)
     if kind == "tool_call":
         return _internal(requested, TOOL_CALL_MAX_TOKENS)
     if kind == "tool_call_file_recovery":

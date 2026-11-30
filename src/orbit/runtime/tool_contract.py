@@ -9,6 +9,7 @@ from urllib.parse import urlparse
 
 from orbit.runtime.artifacts import ARTIFACT_TOOL_NAME, ARTIFACT_VERIFY_TOOL_NAME, validate_artifact_path
 from orbit.runtime.directory_listing import MAX_DEPTH_LIMIT, MAX_ENTRIES_LIMIT
+from orbit.runtime.document_tool import MAX_WORKSPACE_CURSOR_CHARS, MAX_WORKSPACE_PATH_CHARS
 from orbit.runtime.path_guardrails import resolve_inside_workdir
 from orbit.runtime.shell_guardrails import (
     MAX_SHELL_OUTPUT_BYTES,
@@ -219,6 +220,29 @@ def _policy_and_operational(
         if limit is None:
             limit = _integer_limit(arguments, "max_output_size", 1, MAX_SHELL_OUTPUT_BYTES)
         return neutral, limit or neutral
+    if name == "read_file":
+        path = arguments.get("path")
+        if not isinstance(path, str) or not path.strip():
+            return neutral, ContractStageOutcome(False, "empty_required_value", "arguments.path")
+        if (len(path) > MAX_WORKSPACE_PATH_CHARS or path.startswith("~")
+                or any(ord(char) < 32 or ord(char) == 127 or 0xD800 <= ord(char) <= 0xDFFF for char in path)):
+            return neutral, ContractStageOutcome(False, "invalid_path", "arguments.path")
+        try:
+            resolved = resolve_inside_workdir(path, workdir=workdir)
+        except (OSError, RuntimeError, ValueError):
+            return neutral, ContractStageOutcome(False, "invalid_path", "arguments.path")
+        if isinstance(resolved, str):
+            return neutral, ContractStageOutcome(False, "path_outside_workdir", "arguments.path")
+        if len(arguments.get("cursor", "")) > MAX_WORKSPACE_CURSOR_CHARS:
+            return neutral, ContractStageOutcome(False, "invalid_cursor", "arguments.cursor")
+        return neutral, neutral
+    if name == "web_search":
+        query = arguments.get("query")
+        if not isinstance(query, str) or not query.strip():
+            return neutral, ContractStageOutcome(False, "empty_required_value", "arguments.query")
+        if any(0xD800 <= ord(char) <= 0xDFFF for char in query):
+            return neutral, ContractStageOutcome(False, "invalid_query", "arguments.query")
+        return neutral, neutral
     if name == "fetch_url":
         url = arguments.get("url")
         if not isinstance(url, str) or not url.strip():

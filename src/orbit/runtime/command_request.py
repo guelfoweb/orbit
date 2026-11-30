@@ -165,7 +165,7 @@ class RouteContentAdmission:
     tool_call: dict[str, Any] | None = None
 
 
-def admit_route_content(content: str) -> RouteContentAdmission | None:
+def admit_route_content(content: str, *, independent_tools: tuple[str, ...] = ()) -> RouteContentAdmission | None:
     """Decode a whole known envelope once; never rescan its string values."""
     candidate = content.strip()
     wrapper_name = None
@@ -183,6 +183,10 @@ def admit_route_content(content: str) -> RouteContentAdmission | None:
         return None
     if not isinstance(value, dict):
         return None
+    if wrapper_name is None and set(value) == {"tool", "arguments"}:
+        name, arguments = value["tool"], value["arguments"]
+        if isinstance(name, str) and name in independent_tools and isinstance(arguments, dict):
+            return RouteContentAdmission(RouteDecision(ToolRoute.FILESYSTEM, (name,)), _tool_call(name, arguments))
     reason = _canonical_route_reason(candidate)
     if wrapper_name is not None:
         kinds = {**dict.fromkeys(SHELL_TOOL_ALIASES, "canonical_command"),
@@ -217,7 +221,9 @@ def parse_tool_command(content: str) -> ToolRoute | None:
     return decision.route if decision is not None else None
 
 
-def parse_command_decision_from_tool_calls(tool_calls: list[dict[str, Any]]) -> RouteDecision | None:
+def parse_command_decision_from_tool_calls(
+    tool_calls: list[dict[str, Any]], *, independent_tools: tuple[str, ...] = (),
+) -> RouteDecision | None:
     for tool_call in tool_calls:
         function = tool_call.get("function")
         if not isinstance(function, dict):
@@ -225,6 +231,8 @@ def parse_command_decision_from_tool_calls(tool_calls: list[dict[str, Any]]) -> 
         name = function.get("name")
         if not isinstance(name, str):
             continue
+        if name in independent_tools:
+            return RouteDecision(ToolRoute.FILESYSTEM, (name,))
         args = parse_tool_arguments_or_empty(function.get("arguments"))
         if name in ARTIFACT_TOOL_ALIASES:
             # Preserve the selected capability so malformed artifact arguments
@@ -248,7 +256,8 @@ def command_tool_call_from_tool_calls(
     allowed_tool_names: tuple[str, ...],
 ) -> dict[str, Any] | None:
     allowed = set(allowed_tool_names)
-    if not ({"exec_shell_full_command", "fetch_url", "list_directory", "system_info", "write_artifact"} & allowed):
+    if not ({"exec_shell_full_command", "fetch_url", "list_directory", "system_info", "write_artifact",
+             "web_search", "read_file"} & allowed):
         return None
     for tool_call in tool_calls:
         function = tool_call.get("function")
@@ -257,6 +266,8 @@ def command_tool_call_from_tool_calls(
         name = function.get("name")
         if not isinstance(name, str):
             continue
+        if name in {"web_search", "read_file"}:
+            return tool_call if name in allowed else None
         raw_arguments = function.get("arguments")
         args = parse_tool_arguments_or_empty(raw_arguments)
         if name in ARTIFACT_TOOL_ALIASES:
@@ -495,6 +506,8 @@ def decision_tool_names(decision: RouteDecision, prompt: str | None = None) -> t
                 "list_directory",
                 "system_info",
                 "write_artifact",
+                "web_search",
+                "read_file",
             }
         )
     return tool_names_for_decision(decision.route)

@@ -37,6 +37,10 @@ WEB_RECOVERY_PROMPT = (
     'Choose a fresh search with orbit-web-search "query" or read a different verified URL. '
     "Do not repeat the failed lookup or guess the answer. Return one tool call."
 )
+SCOPED_WEB_RECOVERY_PROMPT = (
+    "The web lookup returned no usable evidence. Choose one different available web tool call. "
+    "Use web_search for a new query or fetch_url for a verified address. Do not speculate."
+)
 MIXED_OUTPUT_RETRY_PROMPT = (
     "Try this turn again. If you need a tool, send exactly one native tool call and nothing else. "
     "Put any explanation after the tool result. If you can answer now, send only the answer."
@@ -51,6 +55,8 @@ _DESCRIPTIONS = {
     "fetch_url": "Read a URL and return text evidence.",
     "list_directory": "List directory entries on request or discover a path that has not been supplied.",
     "system_info": "Report local machine specifications.",
+    "web_search": "Search the public web by query. Return candidate sources.",
+    "read_file": "Read a named workspace text, PDF or DOCX file. Continue with the returned cursor.",
     "write_artifact": (
         "Create one UTF-8 text file at a relative path inside workdir. "
         "Overwrite only with user authorization."

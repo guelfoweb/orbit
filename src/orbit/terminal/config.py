@@ -53,7 +53,7 @@ def add_config_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--system")
     parser.add_argument("--no-system", action="store_true", help="Do not send the default system prompt.")
     parser.add_argument("--think", help="Initial thinking mode: off or on.")
-    parser.add_argument("--tools", help="Initial tool mode: off or on.")
+    parser.add_argument("--tools", help="Initial tool mode: off, on or a comma-separated list of tool names.")
     parser.add_argument(
         "--constrain-finish",
         action=argparse.BooleanOptionalAction,

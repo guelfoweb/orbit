@@ -102,10 +102,10 @@ class HybridToolExecutorTests(unittest.TestCase):
             executor = HybridToolExecutor(
                 backend=backend,
                 workdir=Path(tmp),
-                allowed_tool_names=("read_file",),
+                allowed_tool_names=("remote_read",),
             )
 
-            execution = executor.execute("read_file", {"path": "note.txt"}, chunk_budget={})
+            execution = executor.execute("remote_read", {"path": "note.txt"}, chunk_budget={})
 
         self.assertEqual(execution.source, "orbit")
         self.assertIn("unknown tool", execution.result.content)
