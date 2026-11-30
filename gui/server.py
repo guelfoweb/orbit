@@ -72,12 +72,12 @@ class AdoptedServerError(RuntimeError):
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 if __package__:
-    from .model_launch import ModelLaunch, available_threads
+    from .model_launch import ModelLaunch, available_threads, steering_supported
     from .runtime_bundle import ACTIVE_ROOT, verify as _verify_runtime, runtime_environment
     from .source_links import current_source_links, clean_source_links, clean_search_results, search_result_links
     from .workspace_upload import AttachmentTooLarge, import_document, import_document_stream
 else:
-    from model_launch import ModelLaunch, available_threads
+    from model_launch import ModelLaunch, available_threads, steering_supported
     from runtime_bundle import ACTIVE_ROOT, verify as _verify_runtime, runtime_environment
     from source_links import current_source_links, clean_source_links, clean_search_results, search_result_links
     from workspace_upload import AttachmentTooLarge, import_document, import_document_stream
@@ -326,6 +326,7 @@ class ServerManager:
         self._expected_prefill = None
         self._expected_selection = []
         self._expected_launch: ModelLaunch | None = None
+        self._direction_snapshot: tempfile.TemporaryDirectory | None = None
         self._lock = threading.Lock()
         self._closing = threading.Event()
         self._log_path = _REPO_ROOT / "gui" / "server.log"
@@ -425,7 +426,16 @@ class ServerManager:
             if flag not in extra_args:
                 argv += [flag, str(value)]
         log = open(self._log_path, "ab")
+        snapshot = None
         try:
+            launch = self._expected_launch
+            if launch is not None and launch.direction_bytes is not None:
+                # Keep the validated bytes independent of subsequent edits to
+                # the user's file, including when restoring the previous launch.
+                snapshot = tempfile.TemporaryDirectory(prefix="orbit-direction-")
+                direction = Path(snapshot.name) / "steering.direction"
+                direction.write_bytes(launch.direction_bytes)
+                argv[argv.index("--dir-steering-file") + 1] = str(direction)
             if self._closing.is_set():
                 raise RuntimeError("interface is closing")
             self._process = subprocess.Popen(
@@ -436,6 +446,11 @@ class ServerManager:
                 start_new_session=True,
                 env=env,
             )
+            self._direction_snapshot = snapshot
+        except BaseException:
+            if snapshot is not None:
+                snapshot.cleanup()
+            raise
         finally:
             log.close()
 
@@ -571,23 +586,33 @@ class ServerManager:
                 _verify_runtime(Path(_RUNTIME_ROOT))
             self.stop_locked()
             self._expected_launch = launch
-            self._spawn([*extra_args, *launch.flags()] if launch is not None else extra_args)
-        ok = self.wait_ready()
-        if ok:
+            try:
+                self._spawn([*extra_args, *launch.flags()] if launch is not None else extra_args)
+            except (OSError, RuntimeError) as exc:
+                spawn_error = exc
+            else:
+                spawn_error = None
+        if spawn_error is None and self.wait_ready():
             self.adopted = False
-        elif previous:
-            with self._lock:
-                self.stop_locked()
-                self._expected_launch = previous_launch
-                self._spawn(previous)
-            self.wait_ready()
-        else:
-            with self._lock:
-                self.stop_locked()
-                self._expected_selection = previous
-                self._expected_launch = previous_launch
-                self.unloaded = was_unloaded
-        return ok
+            return True
+
+        with self._lock:
+            self.stop_locked()
+            self._expected_selection = previous
+            self._expected_launch = previous_launch
+            self.unloaded = was_unloaded
+            restore = bool(previous and not self._closing.is_set())
+            if restore:
+                try:
+                    self._spawn(previous)
+                except (OSError, RuntimeError) as exc:
+                    _log(f"[gui] Could not restore the previous model: {exc}\n")
+                    restore = False
+        if restore and not self.wait_ready():
+            self.stop()
+        if spawn_error is not None:
+            raise spawn_error
+        return False
 
     def stop_locked(self, *, deadline: float | None = None) -> None:
         process = self._process
@@ -604,6 +629,9 @@ class ServerManager:
                 # A shutdown deadline never becomes an unbounded wait.
                 process.wait(timeout=remaining(10))
         self._process = None
+        if self._direction_snapshot is not None:
+            self._direction_snapshot.cleanup()
+            self._direction_snapshot = None
         timeout = remaining(30)
         if timeout:
             try:
@@ -641,6 +669,8 @@ class ServerManager:
             if not self._owns_listener() and self._server_reachable():
                 raise AdoptedServerError("The active server is not owned by this GUI. Stop it from its own terminal.")
             self.stop_locked()
+            self._expected_selection = []
+            self._expected_launch = None
             self.unloaded = True
 
 
@@ -669,7 +699,7 @@ def discover_model_rows(models_dir: Path | None = None) -> list[dict[str, Any]]:
         rows.append({"intel_gpu_ready": gpu_ready, "model": row.model, "available": available,
                      "verified": verified, "backend_ready": ready,
                      "selectable": available and verified and ready,
-                     "steering_supported": row.model_id == IQ1S_TRIAL_ID,
+                     "steering_supported": steering_supported(row.model_id),
                      "model_id": row.model_id,
                      "path": row.path_or_action if available else None})
     rows.sort(key=lambda row: (not (row["available"] and row["verified"]), row["model"].casefold()))

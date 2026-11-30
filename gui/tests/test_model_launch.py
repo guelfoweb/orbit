@@ -1,4 +1,5 @@
 from pathlib import Path
+import socket
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import Mock, patch
@@ -107,3 +108,53 @@ class ModelLaunchTests(unittest.TestCase):
         manager.matches_loaded.assert_not_called()
         manager.restart.assert_not_called()
         self.assertFalse(state.busy.locked())
+
+    def test_snapshot_keeps_validated_file_bytes_after_source_replacement(self):
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]
+        manager = gui.ServerManager(base_url=f"http://127.0.0.1:{port}", manages=True)
+        manager._log_path = self.root / "server.log"
+        launch = self.parse({"direction_file": self.file.name})
+        original = self.file.read_bytes()
+        self.file.write_bytes(b"this file was edited")
+        process = Mock()
+        process.poll.return_value = 0
+        with patch.object(gui.subprocess, "Popen", return_value=process) as spawn, patch.object(
+            gui, "_RUNTIME_ROOT", None
+        ), patch.object(gui, "_wait_for_port_free"):
+            manager._expected_launch = launch
+            manager._spawn(["--model-id", self.model, "--accelerator", "cpu", *launch.flags()])
+            command = spawn.call_args.args[0]
+            copy = Path(command[command.index("--dir-steering-file") + 1])
+            self.assertNotEqual(copy, self.file)
+            self.assertEqual(copy.read_bytes(), original)
+            manager.stop_locked()
+            self.assertFalse(copy.exists())
+
+    def test_spawn_error_attempts_to_restore_the_prior_settings(self):
+        manager = gui.ServerManager(base_url="http://127.0.0.1:15321", manages=True)
+        launch = self.parse({"threads": 2})
+        manager._expected_launch = self.parse({"threads": 3})
+        old = ["--model-id", self.model, "--threads", "3"]
+        manager._expected_selection = old.copy()
+        with patch.object(manager, "_server_reachable", return_value=False), patch.object(
+            manager, "_spawn", side_effect=[RuntimeError("process refused"), None]
+        ) as spawn, patch.object(manager, "stop_locked"), patch.object(
+            manager, "wait_ready", return_value=True
+        ), patch.object(gui, "_RUNTIME_ROOT", None):
+            with self.assertRaisesRegex(RuntimeError, "process refused"):
+                manager.restart(["--model-id", self.model], launch)
+        self.assertEqual(spawn.call_args_list[-1].args[0], old)
+        self.assertEqual(manager._expected_launch.threads, 3)
+
+    def test_disconnect_discards_rollback_target_and_external_servers_are_read_only(self):
+        manager = gui.ServerManager(base_url="http://127.0.0.1:15321", manages=True)
+        manager._expected_selection = ["--model-id", self.model]
+        manager._expected_launch = self.parse({"threads": 2})
+        with patch.object(manager, "_server_reachable", return_value=False):
+            manager.disconnect_owned()
+        self.assertEqual(manager._expected_selection, [])
+        self.assertIsNone(manager._expected_launch)
+        self.assertTrue(manager.can_switch_model(connected=False))
+        self.assertFalse(manager.can_switch_model(connected=True))

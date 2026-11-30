@@ -1,13 +1,19 @@
 """Validated launch settings for a GUI-owned Orbit server."""
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from hashlib import sha256
 from pathlib import Path
 import os
+from importlib.util import find_spec
 
 
 def available_threads() -> int:
     if hasattr(os, "sched_getaffinity"):
         return len(os.sched_getaffinity(0))
     return os.cpu_count() or 1
+
+
+def steering_supported(model_id: str | None) -> bool:
+    return model_id == "inkling2-mini-ud-iq1-s" and find_spec("orbit.native_llama.directional_steering") is not None
 
 
 @dataclass(frozen=True)
@@ -19,6 +25,7 @@ class ModelLaunch:
     direction_scale: float | None = None
     direction_sha256: str | None = None
     direction_component: str | None = None
+    direction_bytes: bytes | None = field(default=None, repr=False, compare=False)
 
     @classmethod
     def parse(cls, payload, *, workdir: Path, model_id: str | None, accelerator: str):
@@ -61,11 +68,16 @@ class ModelLaunch:
             if not path.is_file():
                 raise ValueError("Choose a regular direction file.")
             direction = SteeringDirection.read(path)
+            with path.open("rb") as stream:
+                # Bound the extra read to the verified payload plus header.
+                direction_bytes = stream.read(len(direction.payload) + 1024)
+            if sha256(direction_bytes).hexdigest() != direction.sha256:
+                raise ValueError("The direction file changed while it was being read. Try again.")
         except (OSError, RuntimeError) as exc:
             raise ValueError("The direction file could not be read. Check the path and permissions.") from exc
         return cls(threads, threads_batch, repack, str(path),
                    checked_scale(-0.5 if scale is None else scale),
-                   direction.sha256, direction.component)
+                   direction.sha256, direction.component, direction_bytes)
 
     def payload(self) -> dict:
         return {key: getattr(self, key) for key in (

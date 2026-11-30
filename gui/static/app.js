@@ -296,6 +296,7 @@ async function showModels() {
         }
         const options = readModelOptions(row);
         const reuse = button.textContent === "New chat";
+        $("model-load-error").hidden = true;
         switching = true;
         syncControls();
         notice(reuse ? "Starting a new chat with the loaded model…" : "Loading the selected model. This may take a few minutes…");
