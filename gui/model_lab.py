@@ -8,7 +8,7 @@ from struct import unpack_from
 from time import monotonic
 from uuid import uuid4
 
-from orbit.native_llama.lab_activations import SHORT_EXPLANATIONS, TOY_DIALOGUE
+from orbit.native_llama.lab_activations import SHORT_EXPLANATIONS, STAGES, TOY_DIALOGUE
 
 
 @dataclass(frozen=True)
@@ -114,28 +114,51 @@ def goal_verdicts(trials: list[dict], review: dict) -> tuple[list[bool | None], 
 class LabTrace:
     """One bounded, read-only snapshot of a guided comparison."""
 
+    # Two 480-token trials sampled once every eight tokens.
+    _HISTORY_LIMIT = 120
+
     def __init__(self) -> None:
         self.id = uuid4().hex
         self.started = monotonic()
         self.bank = None
         self.suggested_scale = None
-        self.frame = {"step": "extract", "scale": None, "activity": "waiting", "elapsed": 0, "activations": None}
+        self.frame = {"step": "extract", "scale": None, "activity": "waiting", "elapsed": 0,
+                      "activations": None, "samples": (), "sample_offset": 0}
 
     def update(self, step: str, *, activity: str = "waiting", scale: float | None = None,
                progress: dict | None = None, activations: dict | None = None) -> None:
+        previous = self.frame
+        samples = previous["samples"]
+        offset = previous["sample_offset"]
+        if activations is not None and (not samples or activations["id"] != samples[-1]["id"]):
+            samples = (*samples, activations)
+            if len(samples) > self._HISTORY_LIMIT:
+                samples = samples[1:]
+                offset += 1
         self.frame = {"step": step, "activity": activity, "scale": scale, "progress": progress,
-                      "activations": self.frame["activations"] if activations is None else activations,
+                      "activations": samples[-1] if samples else None, "samples": samples, "sample_offset": offset,
                       "elapsed": round(monotonic() - self.started, 1)}
 
-    def snapshot(self, known_bank: str | None = None, known_sample: str | None = None) -> dict:
+    def snapshot(self, known_bank: str | None = None, known_sample: str | None = None, *,
+                 stage: int | None = None, history_cursor: int = 0, history_run: str | None = None) -> dict:
         frame = self.frame
         bank = self.bank
         sample = frame["activations"]
         elapsed = frame["elapsed"] if frame["step"] in ("done", "failed") else monotonic() - self.started
-        return {**frame, "id": self.id, "elapsed": round(elapsed, 1), "has_bank": bank is not None,
-                "suggested_scale": self.suggested_scale,
-                "activations": sample if sample is not None and sample["id"] != known_sample else None,
-                "inspection": bank if known_bank != self.id else None}
+        result = {key: value for key, value in frame.items() if key not in ("samples", "sample_offset")}
+        result.update(id=self.id, elapsed=round(elapsed, 1), has_bank=bank is not None,
+                      suggested_scale=self.suggested_scale,
+                      activations=sample if sample is not None and sample["id"] != known_sample else None,
+                      inspection=bank if known_bank != self.id else None)
+        if stage is not None and 0 <= stage < STAGES:
+            offset = frame["sample_offset"]
+            end = offset + len(frame["samples"])
+            start = history_cursor if history_run == self.id and offset <= history_cursor <= end else offset
+            result["history"] = {"stage": stage, "oldest": offset, "start": start, "end": end, "samples": [
+                {"step": item["step"], "scale": item["scale"], "token": item["token"], "values": item["stages"][stage]}
+                for item in frame["samples"][start - offset:]
+            ]}
+        return result
 
 
 def inkling_execution_stages(model: Path, stages: int) -> list[dict]:

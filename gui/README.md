@@ -72,8 +72,11 @@ the change per unit of projection. During the two guided steering trials,
 each stage also displays the measured projection before and after the edit.
 Select a stage to see its activation RMS and eight actual hidden values on
 both sides of the edit, for the sampled token identified above the map.
-Orbit samples one in eight generated tokens and keeps the latest sample in
-memory for the comparison. Rebuild the mainline CPU bridge with
+**Activation history** plots Before and After for the same stage throughout
+the comparison. Choose a trial and a measurement, then click the chart or
+use **Inspect sample** to read the values at a specific token. Orbit keeps the
+current comparison in memory, one sample per eight generated tokens.
+Rebuild the mainline CPU bridge with
 `python3 scripts/build_native.py --family mainline-support` to enable this
 measurement on checkouts with an older native library.
 **Save direction** writes the proposed bank to your workspace on request, and
@@ -90,9 +93,11 @@ tab. The finish reason describes generation completion, including a token
 limit, while the answer text shows what the model chose to say.
 
 Edit **Test prompt** or choose **Custom prompt** to type a baseline of your
-own. Set the steering scale to zero in **Models** before running it. The
-custom draft and its result stay in the browser tab. Guided samples use paired
-examples built into LAB. The expected result is used only during evaluation.
+own. **Run baseline** temporarily turns off active steering and restores the
+previous settings after the response. In this mode, **Expected result** is an
+optional note displayed with the answer in the browser tab. In a guided run,
+Inkling uses it to assess the answers and suggest a scale. Guided samples use
+paired examples built into LAB.
 
 **Build and save preset direction**, under **Manual direction tools**, uses the
 paired examples for the selected sample. Orbit
