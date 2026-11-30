@@ -1,7 +1,9 @@
 """Bound the internal Inkling reasoning frame on compact document calls."""
 
 from orbit.reasoning import current_reasoning_effort
-from orbit.runtime.document_workflow import ANSWER_PROMPT, FOLLOWUP_PROMPT, OBSERVATION_HEADER, PLAN_PROMPT
+from orbit.runtime.document_workflow import (
+    ANSWER_PROMPT, CONTEXT_PLAN_PROMPT, FOLLOWUP_PROMPT, OBSERVATION_HEADER, PLAN_PROMPT,
+)
 
 from .model_profiles import INKLING2_PROFILE_IDS
 
@@ -30,7 +32,7 @@ def budget_for_prompt(client, messages, prompt_tokens):
             return None
     elif roles == ("system", "user", "system"):
         data = messages[-1].get("content", "")
-        if (header != FOLLOWUP_PROMPT
+        if (header not in (CONTEXT_PLAN_PROMPT, FOLLOWUP_PROMPT)
                 and (header != ANSWER_PROMPT or not isinstance(data, str) or not data.startswith(OBSERVATION_HEADER))):
             return None
     else:

@@ -11,7 +11,9 @@ from orbit.backend import ChatResult
 from orbit.backend.base import StreamConsumerAbort
 from orbit.native_llama.document_reasoning import ReasoningFrame
 from orbit.runtime import ChatRuntime
-from orbit.runtime.document_workflow import ANSWER_PROMPT, FOLLOWUP_PROMPT, OBSERVATION_HEADER, PLAN_PROMPT, select_document
+from orbit.runtime.document_workflow import (
+    ANSWER_PROMPT, CONTEXT_PLAN_PROMPT, FOLLOWUP_PROMPT, OBSERVATION_HEADER, PLAN_PROMPT, select_document,
+)
 from orbit.runtime.messages import DEFAULT_SYSTEM_PROMPT
 from orbit.runtime import shell_guardrails
 
@@ -90,6 +92,36 @@ class CompactDocumentTests(unittest.TestCase):
             self.assertEqual(self.ask(runtime, "Read report.pdf. What is the closing line?").content, "Closing gold")
         observation = runtime.evidence_store.reattest_exact(runtime.messages[-2]["evidence_id"])
         self.assertTrue(observation.endswith("Closing gold"))
+        observation = json.loads(backend.calls[-1][0][-1]["content"].removeprefix(OBSERVATION_HEADER))
+        self.assertEqual(observation["coverage"], "selectable PDF text excerpt")
+
+    def test_new_attachment_after_chat_reads_one_complete_pdf_chunk(self):
+        (self.workdir / "report.pdf").write_bytes(b"%PDF-1.7\n")
+        backend = DocumentBackend([('{"read":"report.pdf"}', "stop"), ("Final assessment", "stop")])
+        runtime = self.runtime(backend)
+        dialogue = [{"role": "user", "content": "Reply in English."},
+                    {"role": "assistant", "content": "Of course."}]
+        runtime.messages.extend(dialogue)
+        text = ("Introductory text. " * 105) + "\nFinal assessment."
+        with patch("orbit.runtime.shell_guardrails.extract_pdf_text", return_value=(text, "pdftotext")):
+            result = self.ask(runtime, "What does this contain?\n\nAttached workspace files (relative paths):\n- report.pdf")
+        self.assertEqual(result.content, "Final assessment")
+        plan = backend.calls[0][0]
+        self.assertEqual(plan[0]["content"], CONTEXT_PLAN_PROMPT)
+        self.assertEqual(json.loads(plan[-1]["content"].split("\n", 1)[1]), dialogue)
+        observation = json.loads(backend.calls[-1][0][-1]["content"].removeprefix(OBSERVATION_HEADER))
+        self.assertEqual(observation["coverage"], "selectable PDF text")
+        self.assertEqual(observation["text"], text)
+
+    def test_byte_truncated_pdf_chunk_is_an_excerpt(self):
+        (self.workdir / "report.pdf").write_bytes(b"%PDF-1.7\n")
+        backend = DocumentBackend([('{"read":"report.pdf"}', "stop"), ("Partial.", "stop")])
+        text = "🏁" * 2995
+        with patch("orbit.runtime.shell_guardrails.extract_pdf_text", return_value=(text, "pdftotext")):
+            self.ask(self.runtime(backend), "Read report.pdf.")
+        observation = json.loads(backend.calls[-1][0][-1]["content"].removeprefix(OBSERVATION_HEADER))
+        self.assertTrue(observation["text"].endswith("\n[truncated]"))
+        self.assertEqual(observation["coverage"], "selectable PDF text excerpt")
 
     def test_unadmitted_proposals_never_execute_the_compact_read(self):
         relative = self.path.relative_to(self.workdir).as_posix()
