@@ -5,7 +5,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 import gui.server as gui
-from gui.model_launch import ModelLaunch
+from gui.model_launch import ModelLaunch, cgroup_memory_budget, cpu_model_memory_error
 from orbit.native_llama.directional_steering import build_bank
 
 
@@ -23,6 +23,28 @@ class ModelLaunchTests(unittest.TestCase):
 
     def parse(self, payload, *, model=None, device="cpu"):
         return ModelLaunch.parse(payload, workdir=self.root, model_id=model or self.model, accelerator=device)
+
+    def test_cgroup_budget_includes_parent_throttling_and_hard_caps(self):
+        membership = self.root / "cgroup"
+        membership.write_text("0::/slice/app\n")
+        mount = self.root / "mount"
+        (mount / "slice/app").mkdir(parents=True)
+        (mount / "slice/memory.high").write_text("12\n")
+        (mount / "slice/app/memory.max").write_text("15\n")
+        (mount / "slice/app/memory.high").write_text("max\n")
+        self.assertEqual(cgroup_memory_budget(membership, mount), 12)
+        (mount / "slice/app/memory.max").write_text("8\n")
+        self.assertEqual(cgroup_memory_budget(membership, mount), 8)
+        membership.write_text("0::/../elsewhere\n")
+        self.assertIsNone(cgroup_memory_budget(membership, mount))
+
+    def test_model_footprint_sums_split_files(self):
+        first = self.root / "test-00001-of-00002.gguf"
+        second = self.root / "test-00002-of-00002.gguf"
+        first.write_bytes(b"one")
+        second.write_bytes(b"two")
+        self.assertIsNotNone(cpu_model_memory_error(first, 5))
+        self.assertIsNone(cpu_model_memory_error(first, 6))
 
     def test_flags_and_fingerprint_bind_the_actual_startup(self):
         launch = self.parse({
