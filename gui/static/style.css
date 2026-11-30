@@ -207,7 +207,7 @@ a { color: var(--green); text-underline-offset: 3px; }
 .lab-page #sidebar, .lab-page #workspace-shell, .lab-page #panel-backdrop { display: none; }
 .lab-page #side-panel { position: static; width: 100%; height: 100dvh; box-shadow: none; }
 .lab-page #panel-content, .lab-page .panel-top { padding-inline: max(20px,calc((100% - 1220px) / 2)); }
-.lab-page #panel-close { font-size: 13px; }
+.lab-page #panel-close { width: auto; height: auto; padding: 7px 12px; font-size: 13px; white-space: nowrap; }
 .lab-page .panel-top h2 { font-size: 27px; }
 #lab-btn { text-decoration: none; }
 .panel-top { display: flex; justify-content: space-between; align-items: center; position: sticky; top: 0; z-index: 1; border-bottom: 1px solid var(--line); background: var(--bg); padding: 15px 22px; }
