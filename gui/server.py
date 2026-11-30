@@ -96,9 +96,9 @@ if str(_SRC) not in sys.path:
     sys.path.insert(0, str(_SRC))
 
 if __package__:
-    from .model_lab import LAB_EXPERIMENTS, MAX_LAB_SCALES, LabDirectionDraft, LabExperiment, LabTrace, direction_inspection, goal_review_prompt, goal_verdicts, parse_lab_scales
+    from .model_lab import CUSTOM_LAB_EXPERIMENTS, LAB_EXPERIMENTS, MAX_LAB_SCALES, LabDirectionDraft, LabExperiment, LabTrace, direction_inspection, goal_review_prompt, goal_verdicts, parse_lab_scales
 else:
-    from model_lab import LAB_EXPERIMENTS, MAX_LAB_SCALES, LabDirectionDraft, LabExperiment, LabTrace, direction_inspection, goal_review_prompt, goal_verdicts, parse_lab_scales
+    from model_lab import CUSTOM_LAB_EXPERIMENTS, LAB_EXPERIMENTS, MAX_LAB_SCALES, LabDirectionDraft, LabExperiment, LabTrace, direction_inspection, goal_review_prompt, goal_verdicts, parse_lab_scales
 
 from orbit.reasoning import parse_reasoning_effort  # noqa: E402
 from orbit.native_llama.lab_activations import DIGEST_ENV, PAPER_PLANE_PROMPT, request_digest  # noqa: E402
@@ -1797,7 +1797,8 @@ class GuiRequestHandler(BaseHTTPRequestHandler):
                         "samples": [{"title": title, "prompt": prompt} for title, prompt in experiment.samples()],
                     }
                     for key, experiment in LAB_EXPERIMENTS.items()
-                ], "paper_plane_prompt": PAPER_PLANE_PROMPT, "max_scales": MAX_LAB_SCALES})
+                ], "paper_plane_prompt": PAPER_PLANE_PROMPT, "custom_prompts": list(CUSTOM_LAB_EXPERIMENTS),
+                    "max_scales": MAX_LAB_SCALES})
         elif path == "/api/lab/progress":
             if self._api_guard():
                 trace = self.server.state.lab_trace
@@ -2080,10 +2081,10 @@ class GuiRequestHandler(BaseHTTPRequestHandler):
                 return
             prompt = prompt.strip()
             if evaluate:
-                if prompt != PAPER_PLANE_PROMPT:
-                    self._send_json({"error": "Use the paper-plane example to evaluate scales in Custom prompt."}, status=400)
+                name = CUSTOM_LAB_EXPERIMENTS.get(prompt)
+                if name is None:
+                    self._send_json({"error": "Use a supported test prompt to evaluate scales."}, status=400)
                     return
-                name = "toy-dialogue"
                 experiment = LAB_EXPERIMENTS[name]
         elif not build:
             if type(variant) is not int or not 0 <= variant < len(samples):
