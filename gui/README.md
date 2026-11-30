@@ -52,8 +52,23 @@ and its tooltip shows the activation component.
 
 ### LAB
 
-With IQ1_S loaded on CPU in a managed GUI, open **LAB** and choose an experiment
-and a prompt variant.
+Open **LAB** in the managed GUI and select a verified local model for baseline
+runs. To compare steering scales, load Inkling IQ1_S on CPU, choose an
+**Experiment** and **Prompt variant**, and describe the desired answer in
+**Expected result**. For example, with **Red kite**, enter “The character names
+the red kite as the only object in the box.”
+
+**Evaluate scales** runs the same guided prompt at scale zero and at two preset
+scales. Inkling judges the three answers against the expected result with
+steering and tools off. When the baseline misses the goal, LAB suggests the
+smallest tested change that meets it. Read the answers to check the verdict.
+Expand **Other tested scale** for the third response and **Inspect layers and
+hidden components** to inspect the candidate direction before saving it.
+**Save direction** writes the proposed bank to your workspace on request, and
+**Open in Models** fills in the path and the suggested scale. Evaluation
+restores the original startup settings and keeps the conversation.
+
+For a manual comparison, choose a guided sample in LAB.
 Run it with steering off to record a baseline. Apply a compatible direction
 in **Models**, reopen **LAB**, and run the same sample with steering active.
 The two results show the answer, live scale, token counts, elapsed time, and
@@ -64,15 +79,17 @@ limit, while the answer text shows what the model chose to say.
 
 Edit **Test prompt** or choose **Custom prompt** to type a baseline of your
 own. Set the steering scale to zero in **Models** before running it. The
-custom draft and its result stay in the browser tab.
+custom draft and its result stay in the browser tab. Guided samples use paired
+examples built into LAB. The expected result is used only during evaluation.
 
-**Build FFN direction** uses the paired examples for the selected sample. Orbit
+**Build and save preset direction**, under **Manual direction tools**, uses the
+paired examples for the selected sample. Orbit
 stops its model, runs the shared CPU extractor, reconnects the original model,
 and saves an `.ff.direction` file under the workspace's attachments directory.
 **Open in Models** fills in its path and starting scale. The sample itself is
 held out from extraction.
 
-**Inspect FFN direction** shows the eight largest coefficients by absolute
+**Inspect layers and hidden components** shows the eight largest coefficients by absolute
 value for each execution stage, retaining the sign and zero-based hidden
 index. A repeated layer pass has its own stage. The panel describes the
 generated bank. The per-input activation change also depends on the model's
