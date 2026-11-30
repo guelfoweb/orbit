@@ -70,3 +70,8 @@ assert(renderMarkdown('(https://www.python.org/downloads/),').includes('</a>),')
 assert(renderMarkdown('https://example.org/a_(b)').includes('href="https://example.org/a_(b)"'));
 assert(renderMarkdown('(https://example.org/a_(b)).').includes('href="https://example.org/a_(b)"'));
 assert(!renderMarkdown('`(https://www.python.org/downloads/)`').includes('<a'));
+
+const unresolved = renderMarkdown('File contents evidence:' + ref + ' [unresolved evidence reference]');
+assert(unresolved.includes('>Source unavailable</span>'));
+assert(!unresolved.includes('[unresolved evidence reference]'));
+assert(!unresolved.includes(ref));

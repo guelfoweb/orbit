@@ -27,7 +27,7 @@ function renderInline(text, sources = {}) {
   const code = /`([^`\n]+)`/;
   const bold = /\*\*([^*\n]+)\*\*/;
   const italic = /(^|[^*])\*([^*\n]+)\*(?!\*)/;
-  const evidence = /\bevidence:[ \t]*(ev_[a-f0-9]{12}_[a-f0-9]{16})\b/;
+  const evidence = /\bevidence:[ \t]*(ev_[a-f0-9]{12}_[a-f0-9]{16})\b( \[unresolved evidence reference\])?/;
   const link = /\[([^\]\n]+)\]\(([^)\s]+)\)/;
   for (;;) {
     const candidates = [];
@@ -46,7 +46,9 @@ function renderInline(text, sources = {}) {
     candidates.sort((a, x) => a.i.index - x.i.index);
     const { i, kind } = candidates[0];
     out += escapeHtml(rest.slice(0, i.index));
-    if (kind === "source" || (kind === "evidence" && sources && Object.hasOwn(sources, i[1]))) {
+    if (kind === "evidence" && i[2]) {
+      out += '<span class="evidence-ref" role="note">Source unavailable</span>';
+    } else if (kind === "source" || (kind === "evidence" && sources && Object.hasOwn(sources, i[1]))) {
       const row = sources[i[1]];
       const links = row && Array.isArray(row.links) ? row.links.slice(0, 3) : [];
       const safe = links.filter(link => link && typeof link.url === "string" && safeHref(link.url));
