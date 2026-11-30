@@ -23,7 +23,7 @@ from orbit.native_llama.capabilities import safe_native_capability_manifest
 from orbit.native_llama.chat_template import render_gemma4_route_prompt_segments
 from orbit.native_llama.document_reasoning import VERSION as DOCUMENT_WORKFLOW_VERSION, supported as document_workflow_supported
 from orbit.native_llama.directional_steering import SteeringDirection, checked_scale
-from orbit.native_llama.lab_activations import DIGEST_ENV, GUIDED_PROMPTS, request_digest, sampling_scope
+from orbit.native_llama.lab_activations import DIGEST_ENV, LAB_EVALUATION_PROMPTS, request_digest, sampling_scope
 from orbit.native_llama.client import (
     NativeClientConfig,
     NativeLlamaClient,
@@ -135,7 +135,7 @@ def _sample_lab_request(request: ChatRequest) -> bool:
                 and request.temperature == 0 and request.max_tokens == 480 and not request.stop
                 and not request.tools and not request.artifact_content and request_digest(request.messages) == digest
                 and request.messages[0]["content"] == CHAT_SYSTEM_PROMPT
-                and request.messages[1]["content"] in GUIDED_PROMPTS)
+                and request.messages[1]["content"] in LAB_EVALUATION_PROMPTS)
 
 
 class OrbitNativeServer:

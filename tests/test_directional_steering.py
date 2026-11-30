@@ -11,7 +11,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from orbit.native_llama.client import NativeClientConfig, NativeLlamaClient
-from orbit.native_llama.lab_activations import DIGEST_ENV, PAPER_PLANE_PROMPT, SYNTHETIC_CONTACT_PROMPT, TOY_DIALOGUE, request_digest, sampling_enabled, sampling_scope, validated_sample
+from orbit.native_llama.lab_activations import DIGEST_ENV, PAPER_PLANE_PROMPT, SYNTHETIC_CONTACT_PROMPT, request_digest, sampling_enabled, sampling_scope, validated_sample
 from orbit.native_server.app import _sample_lab_request
 from orbit.native_server.protocol import parse_chat_request
 from orbit.runtime.messages import with_chat_system_prompt
@@ -131,8 +131,8 @@ class DirectionalSteeringTests(unittest.TestCase):
         clear.assert_called_once()
         self.assertFalse(client._session.continuation_ready)
 
-    def test_lab_sampling_is_scoped_to_the_exact_guided_request(self):
-        messages = with_chat_system_prompt([{"role": "user", "content": TOY_DIALOGUE[0][1]}])
+    def test_lab_sampling_is_scoped_to_the_exact_custom_request(self):
+        messages = with_chat_system_prompt([{"role": "user", "content": PAPER_PLANE_PROMPT}])
         request = parse_chat_request({"messages": messages, "stream": True, "thinking": False,
                                       "reasoning_effort": "none", "temperature": 0, "max_tokens": 480})
         with patch.dict(os.environ, {DIGEST_ENV: request_digest(messages)}):
@@ -140,7 +140,7 @@ class DirectionalSteeringTests(unittest.TestCase):
             self.assertFalse(_sample_lab_request(replace(request, stream=False)))
             self.assertFalse(_sample_lab_request(replace(request, tools=[{"name": "read"}])))
             self.assertFalse(_sample_lab_request(replace(request, messages=with_chat_system_prompt(
-                [{"role": "user", "content": TOY_DIALOGUE[1][1]}]))))
+                [{"role": "user", "content": SYNTHETIC_CONTACT_PROMPT}]))))
         for changed in ([messages[0], {"role": "user", "content": "Count the windows."}],
                         [messages[0], {"role": "user", "content": PAPER_PLANE_PROMPT + " Add a second sentence."}],
                         [messages[0], {"role": "user", "content": SYNTHETIC_CONTACT_PROMPT + " Add a second sentence."}],
@@ -149,9 +149,9 @@ class DirectionalSteeringTests(unittest.TestCase):
                 self.assertFalse(_sample_lab_request(replace(request, messages=changed)))
         for prompt in (PAPER_PLANE_PROMPT, SYNTHETIC_CONTACT_PROMPT):
             with self.subTest(prompt=prompt):
-                guided = with_chat_system_prompt([{"role": "user", "content": prompt}])
-                with patch.dict(os.environ, {DIGEST_ENV: request_digest(guided)}):
-                    self.assertTrue(_sample_lab_request(replace(request, messages=guided)))
+                custom = with_chat_system_prompt([{"role": "user", "content": prompt}])
+                with patch.dict(os.environ, {DIGEST_ENV: request_digest(custom)}):
+                    self.assertTrue(_sample_lab_request(replace(request, messages=custom)))
         with self.assertRaises(RuntimeError), sampling_scope(True):
             self.assertTrue(sampling_enabled.get())
             raise RuntimeError("sampling request ended")

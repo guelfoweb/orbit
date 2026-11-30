@@ -96,12 +96,12 @@ if str(_SRC) not in sys.path:
     sys.path.insert(0, str(_SRC))
 
 if __package__:
-    from .model_lab import CUSTOM_LAB_EXPERIMENTS, LAB_EXPERIMENTS, MAX_LAB_SCALES, LabDirectionDraft, LabExperiment, LabTrace, direction_inspection, goal_review_prompt, goal_verdicts, parse_lab_scales
+    from .model_lab import LAB_DIRECTIONS, MAX_LAB_SCALES, LabDirection, LabDirectionDraft, LabTrace, direction_inspection, goal_review_prompt, goal_verdicts, parse_lab_scales
 else:
-    from model_lab import CUSTOM_LAB_EXPERIMENTS, LAB_EXPERIMENTS, MAX_LAB_SCALES, LabDirectionDraft, LabExperiment, LabTrace, direction_inspection, goal_review_prompt, goal_verdicts, parse_lab_scales
+    from model_lab import LAB_DIRECTIONS, MAX_LAB_SCALES, LabDirection, LabDirectionDraft, LabTrace, direction_inspection, goal_review_prompt, goal_verdicts, parse_lab_scales
 
 from orbit.reasoning import parse_reasoning_effort  # noqa: E402
-from orbit.native_llama.lab_activations import DIGEST_ENV, PAPER_PLANE_PROMPT, request_digest  # noqa: E402
+from orbit.native_llama.lab_activations import DIGEST_ENV, request_digest  # noqa: E402
 from orbit.runtime.messages import with_chat_system_prompt  # noqa: E402
 from orbit.backend.base import RecoverableBackendError, StreamConsumerAbort  # noqa: E402
 from orbit.backend.llama_server import LlamaServerBackend  # noqa: E402
@@ -1791,14 +1791,7 @@ class GuiRequestHandler(BaseHTTPRequestHandler):
                     state.busy.release()
         elif path == "/api/lab":
             if self._api_guard():
-                self._send_json({"experiments": [
-                    {
-                        "id": key, "title": experiment.title, "scale": experiment.scale,
-                        "samples": [{"title": title, "prompt": prompt} for title, prompt in experiment.samples()],
-                    }
-                    for key, experiment in LAB_EXPERIMENTS.items()
-                ], "paper_plane_prompt": PAPER_PLANE_PROMPT, "custom_prompts": list(CUSTOM_LAB_EXPERIMENTS),
-                    "max_scales": MAX_LAB_SCALES})
+                self._send_json({"custom_prompts": list(LAB_DIRECTIONS), "max_scales": MAX_LAB_SCALES})
         elif path == "/api/lab/progress":
             if self._api_guard():
                 trace = self.server.state.lab_trace
@@ -1921,8 +1914,8 @@ class GuiRequestHandler(BaseHTTPRequestHandler):
             self._handle_disconnect(state)
             return
 
-        if path in ("/api/lab/run", "/api/lab/build", "/api/lab/evaluate"):
-            self._handle_lab(state, build=path.endswith("/build"), evaluate=path.endswith("/evaluate"))
+        if path in ("/api/lab/run", "/api/lab/evaluate"):
+            self._handle_lab(state, evaluate=path == "/api/lab/evaluate")
             return
 
         if path == "/api/lab/save":
@@ -2061,43 +2054,27 @@ class GuiRequestHandler(BaseHTTPRequestHandler):
 
     # -- model switching ------------------------------------------------------
 
-    def _handle_lab(self, state: GuiState, *, build: bool, evaluate: bool = False) -> None:
+    def _handle_lab(self, state: GuiState, *, evaluate: bool = False) -> None:
         payload = self._read_json_body() or {}
-        variant = payload.get("variant", 0)
-        custom = variant == "custom"
-        name = payload.get("experiment", "toy-dialogue" if custom else None)
-        experiment = LAB_EXPERIMENTS.get(name) if isinstance(name, str) else None
-        if experiment is None:
-            self._send_json({"error": "Choose a LAB experiment."}, status=400)
+        if "experiment" in payload or payload.get("variant", "custom") != "custom":
+            self._send_json({"error": "Enter a test prompt directly."}, status=400)
             return
-        samples = experiment.samples()
-        if custom:
-            if build:
-                self._send_json({"error": "Choose a guided prompt variant for directional steering."}, status=400)
-                return
-            prompt = payload.get("prompt")
-            if not isinstance(prompt, str) or not prompt.strip() or len(prompt) > 2000 or "\x00" in prompt:
-                self._send_json({"error": "Enter a test prompt of 1 to 2,000 characters."}, status=400)
-                return
-            prompt = prompt.strip()
-            if evaluate:
-                name = CUSTOM_LAB_EXPERIMENTS.get(prompt)
-                if name is None:
-                    self._send_json({"error": "Use a supported test prompt to evaluate scales."}, status=400)
-                    return
-                experiment = LAB_EXPERIMENTS[name]
-        elif not build:
-            if type(variant) is not int or not 0 <= variant < len(samples):
-                self._send_json({"error": "Choose a prompt variant for this experiment."}, status=400)
-                return
-            _, prompt = samples[variant]
-        goal = payload.get("expected_result")
-        if evaluate and (not isinstance(goal, str) or not goal.strip() or len(goal) > 800 or "\x00" in goal):
-            self._send_json({"error": "Enter an expected result of 1 to 800 characters."}, status=400)
+        prompt = payload.get("prompt")
+        if not isinstance(prompt, str) or not prompt.strip() or len(prompt) > 2000 or "\x00" in prompt:
+            self._send_json({"error": "Enter a test prompt of 1 to 2,000 characters."}, status=400)
             return
+        prompt = prompt.strip()
         if evaluate:
+            direction = LAB_DIRECTIONS.get(prompt)
+            if direction is None:
+                self._send_json({"error": "Use a supported test prompt to evaluate scales."}, status=400)
+                return
+            goal = payload.get("expected_result")
+            if not isinstance(goal, str) or not goal.strip() or len(goal) > 800 or "\x00" in goal:
+                self._send_json({"error": "Enter an expected result of 1 to 800 characters."}, status=400)
+                return
             try:
-                scales = parse_lab_scales(payload["scales"]) if "scales" in payload else experiment.trial_scales()
+                scales = parse_lab_scales(payload["scales"]) if "scales" in payload else direction.trial_scales()
             except ValueError as exc:
                 self._send_json({"error": str(exc)}, status=400)
                 return
@@ -2106,36 +2083,25 @@ class GuiRequestHandler(BaseHTTPRequestHandler):
             return
         try:
             try:
-                props = state.manager.lab_model_props(require_steering=build or evaluate)
+                props = state.manager.lab_model_props(require_steering=evaluate)
             except ValueError as exc:
                 self._send_json({"error": str(exc)}, status=409)
                 return
-            if custom and not evaluate and "directional_steering" not in props:
+            if not evaluate and "directional_steering" not in props:
                 self._send_json({"error": "Orbit could not verify that steering is off."}, status=409)
                 return
-            model_path = props.get("model_path")
-            model = Path(model_path) if isinstance(model_path, str) and model_path else None
             if evaluate:
+                model_path = props.get("model_path")
+                model = Path(model_path) if isinstance(model_path, str) and model_path else None
                 state.lab_direction_draft = None
                 trace = state.lab_trace = LabTrace(scales)
                 try:
-                    result = self._evaluate_lab_goal(state, name, experiment, prompt, goal.strip(), trace, model)
+                    result = self._evaluate_lab_goal(state, direction, prompt, goal.strip(), trace, model)
                 except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired):
                     trace.update("failed")
                     raise
                 self._send_json(result)
-            elif build:
-                with tempfile.TemporaryDirectory(prefix="orbit-lab-") as sandbox:
-                    directory = Path(sandbox)
-                    target, contrast = experiment.write_examples(directory)
-                    output = directory / "bank.direction"
-                    state.manager.capture_lab_direction(target, contrast, output, state.models_dir)
-                    inspection = direction_inspection(output, model)
-                    with output.open("rb") as stream:
-                        built = import_direction_stream(state.workdir, f"{name}.ff.direction",
-                                                        stream, output.stat().st_size)
-                self._send_json({"direction": built, "inspection": inspection})
-            elif custom and props["directional_steering"] is not None:
+            elif props["directional_steering"] is not None:
                 try:
                     base, original = state.manager.lab_selection()
                 except ValueError as exc:
@@ -2156,7 +2122,7 @@ class GuiRequestHandler(BaseHTTPRequestHandler):
         except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as exc:
             self._send_json({"error": str(exc)}, status=500)
         finally:
-            if build or evaluate:
+            if evaluate:
                 state._context_cache = (None, None)
             state.busy.release()
 
@@ -2181,7 +2147,7 @@ class GuiRequestHandler(BaseHTTPRequestHandler):
             },
         }
 
-    def _evaluate_lab_goal(self, state: GuiState, name: str, experiment: LabExperiment, prompt: str, goal: str,
+    def _evaluate_lab_goal(self, state: GuiState, direction: LabDirection, prompt: str, goal: str,
                            trace: LabTrace, model: Path | None) -> dict:
         manager = state.manager
         base, original = manager.lab_selection()
@@ -2209,7 +2175,7 @@ class GuiRequestHandler(BaseHTTPRequestHandler):
 
         with tempfile.TemporaryDirectory(prefix="orbit-lab-") as sandbox:
             directory = Path(sandbox)
-            target, contrast = experiment.write_examples(directory)
+            target, contrast = direction.write_examples(directory)
             output = directory / "bank.direction"
             manager.capture_lab_direction(target, contrast, output, state.models_dir, on_pair=capture_progress)
             inspection = direction_inspection(output, model)
@@ -2235,7 +2201,7 @@ class GuiRequestHandler(BaseHTTPRequestHandler):
             recommendation = None
             if winner is not None:
                 winning_launch = candidates[winner - 1]
-                draft = LabDirectionDraft(uuid.uuid4().hex, name, winning_launch.direction_scale, winning_launch.direction_bytes)
+                draft = LabDirectionDraft(uuid.uuid4().hex, direction.name, winning_launch.direction_scale, winning_launch.direction_bytes)
                 state.lab_direction_draft = draft
                 recommendation = {"draft": draft.id, "scale": draft.scale}
                 trace.suggested_scale = draft.scale
@@ -2282,7 +2248,7 @@ class GuiRequestHandler(BaseHTTPRequestHandler):
                 self._send_json({"error": "This LAB recommendation has expired. Evaluate the scales again."}, status=409)
                 return
             try:
-                direction = import_direction_stream(state.workdir, f"{draft.experiment}.ff.direction",
+                direction = import_direction_stream(state.workdir, f"{draft.direction_name}.ff.direction",
                                                     BytesIO(draft.bank), len(draft.bank))
             except (OSError, ValueError) as exc:
                 self._send_json({"error": str(exc)}, status=500)
