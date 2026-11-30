@@ -63,6 +63,24 @@ class LabTests(unittest.TestCase):
         self.assertEqual(trace.snapshot()["suggested_scale"], 2)
         self.assertIsNone(trace.snapshot()["progress"])
 
+    def test_trace_history_is_bounded_stage_specific_and_cursor_aware(self):
+        trace = LabTrace()
+        trace._HISTORY_LIMIT = 2
+        for token in (1, 9, 17):
+            sample = {"id": f"sample-{token}", "step": "trial1", "scale": 1, "token": token,
+                      "stages": [[token, stage] for stage in range(48)]}
+            trace.update("trial1", activations=sample)
+            trace.update("trial1", activations=sample)
+        self.assertNotIn("samples", trace.snapshot())
+        self.assertNotIn("history", trace.snapshot(stage=48))
+        history = trace.snapshot(stage=24, history_run=trace.id, history_cursor=0)["history"]
+        self.assertEqual((history["oldest"], history["start"], history["end"]), (1, 1, 3))
+        self.assertEqual([row["values"] for row in history["samples"]], [[9, 24], [17, 24]])
+        delta = trace.snapshot(stage=7, history_run=trace.id, history_cursor=2)["history"]
+        self.assertEqual(delta["start"], 2)
+        self.assertEqual(delta["samples"], [{"step": "trial1", "scale": 1, "token": 17, "values": [17, 7]}])
+        self.assertEqual(trace.snapshot(stage=7, history_run="old", history_cursor=3)["history"]["start"], 1)
+
     def test_capture_reports_only_new_complete_pairs(self):
         with TemporaryDirectory() as root:
             manager = gui.ServerManager(base_url="http://127.0.0.1:12120", manages=True)
@@ -177,8 +195,9 @@ class LabTests(unittest.TestCase):
         self.assertIsNone(response["steering"])
         self.assertEqual(state.runtime.mock_calls, [])
 
-    def test_custom_prompt_cannot_run_with_active_or_unknown_steering(self):
+    def test_custom_prompt_cannot_run_with_unverified_steering(self):
         manager = Mock()
+        manager.lab_selection.side_effect = ValueError("Cannot verify the active configuration.")
         state = SimpleNamespace(manager=manager, busy=threading.Lock())
         for props in ({"directional_steering": {"scale": -0.5}}, {}):
             with self.subTest(props=props), patch.object(gui, "ChatRuntime") as runtime:
@@ -189,6 +208,60 @@ class LabTests(unittest.TestCase):
                 self.assertEqual(handler._send_json.call_args.kwargs["status"], 409)
                 runtime.assert_not_called()
                 self.assertFalse(state.busy.locked())
+
+    def test_custom_baseline_attests_neutral_launch_and_restores_active_steering(self):
+        for failure in (None, "neutral", "generation"):
+            with self.subTest(failure=failure):
+                original = gui.ModelLaunch(threads=4, direction_file="old.ff.direction", direction_scale=-0.5,
+                                           direction_sha256="old", direction_component="ffn_out")
+                active_launch = original
+                manager = Mock(base_url="http://127.0.0.1:12120")
+                base = ["--model-id", gui.IQ1S_TRIAL_ID]
+                manager.lab_selection.return_value = (base, original)
+
+                def props(**_):
+                    steering = None if active_launch.direction_scale is None and failure != "neutral" else {
+                        "scale": -0.5, "component": "ffn_out", "direction_sha256": "old",
+                    }
+                    return {"threads": active_launch.threads, "directional_steering": steering}
+
+                def restart(args, *, launch: gui.ModelLaunch):
+                    nonlocal active_launch
+                    self.assertEqual(args, base)
+                    self.assertEqual(launch.threads, 4)
+                    launches.append(launch)
+                    active_launch = launch
+                    return True
+
+                launches = []
+                manager.matches_loaded.side_effect = lambda *_, launch: launch == active_launch
+                manager.lab_model_props.side_effect = props
+                manager.restart.side_effect = restart
+                state = SimpleNamespace(manager=manager, busy=threading.Lock(), _context_cache=("cached", 5))
+                handler = self.handler()
+                handler._read_json_body.return_value.update(variant="custom", prompt="What colour is snow?",
+                                                            expected_result="Private baseline note.")
+
+                def run(model, actual, prompt):
+                    self.assertIs(model, manager)
+                    self.assertIsNone(actual["directional_steering"])
+                    self.assertIsNone(active_launch.lab_activation_digest)
+                    self.assertEqual(prompt, "What colour is snow?")
+                    if failure == "generation":
+                        raise RuntimeError("Stopped during generation")
+                    return {"answer": "White.", "steering": None}
+
+                with patch.object(handler, "_run_lab_prompt", side_effect=run) as call:
+                    handler._handle_lab(state, build=False)
+                self.assertEqual(call.call_count, int(failure != "neutral"))
+                self.assertEqual([item.direction_scale for item in launches], [None, -0.5])
+                self.assertEqual(active_launch, original)
+                self.assertEqual(state._context_cache, (None, None))
+                self.assertFalse(state.busy.locked())
+                if failure is None:
+                    self.assertEqual(handler._send_json.call_args.args[0], {"answer": "White.", "steering": None})
+                else:
+                    self.assertEqual(handler._send_json.call_args.kwargs["status"], 500)
 
     def test_custom_prompt_cannot_trigger_a_direction_build_or_run_with_empty_input(self):
         state = SimpleNamespace(busy=threading.Lock(), manager=Mock())

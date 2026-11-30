@@ -1803,8 +1803,14 @@ class GuiRequestHandler(BaseHTTPRequestHandler):
                 trace = self.server.state.lab_trace
                 query = urllib.parse.urlsplit(self.path).query
                 known = urllib.parse.parse_qs(query)
-                self._send_json({"trace": trace.snapshot(known.get("bank", [None])[0], known.get("sample", [None])[0])
-                                 if trace is not None else None})
+                stage = known.get("stage", [""])[0]
+                cursor = known.get("cursor", [""])[0]
+                self._send_json({"trace": trace.snapshot(
+                    known.get("bank", [None])[0], known.get("sample", [None])[0],
+                    stage=int(stage) if re.fullmatch(r"[0-9]{1,2}", stage) else None,
+                    history_cursor=int(cursor) if re.fullmatch(r"[0-9]{1,6}", cursor) else 0,
+                    history_run=known.get("run", [None])[0],
+                ) if trace is not None else None})
         else:
             self._send_json({"error": "not found"}, status=404)
 
@@ -2091,8 +2097,8 @@ class GuiRequestHandler(BaseHTTPRequestHandler):
             except ValueError as exc:
                 self._send_json({"error": str(exc)}, status=409)
                 return
-            if custom and ("directional_steering" not in props or props["directional_steering"] is not None):
-                self._send_json({"error": "Set steering to 0 in Models to run a custom prompt."}, status=409)
+            if custom and "directional_steering" not in props:
+                self._send_json({"error": "Orbit could not verify that steering is off."}, status=409)
                 return
             model_path = props.get("model_path")
             model = Path(model_path) if isinstance(model_path, str) and model_path else None
@@ -2116,6 +2122,22 @@ class GuiRequestHandler(BaseHTTPRequestHandler):
                         built = import_direction_stream(state.workdir, f"{name}.ff.direction",
                                                         stream, output.stat().st_size)
                 self._send_json({"direction": built, "inspection": inspection})
+            elif custom and props["directional_steering"] is not None:
+                try:
+                    base, original = state.manager.lab_selection()
+                except ValueError as exc:
+                    self._send_json({"error": str(exc)}, status=409)
+                    return
+                if original is None:
+                    self._send_json({"error": "Orbit could not verify the current steering configuration."}, status=409)
+                    return
+                try:
+                    neutral_props = self._select_lab_launch(state.manager, base, self._neutral_lab_launch(original))
+                    result = self._run_lab_prompt(state.manager, neutral_props, prompt)
+                finally:
+                    state._context_cache = (None, None)
+                    self._restore_lab_launch(state.manager, base, original)
+                self._send_json(result)
             else:
                 self._send_json(self._run_lab_prompt(state.manager, props, prompt))
         except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as exc:
@@ -2150,23 +2172,11 @@ class GuiRequestHandler(BaseHTTPRequestHandler):
                            trace: LabTrace, model: Path | None) -> dict:
         manager = state.manager
         base, original = manager.lab_selection()
-        neutral = replace(original or ModelLaunch(), direction_file=None, direction_scale=None,
-                          direction_sha256=None, direction_component=None, direction_bytes=None,
-                          lab_activation_digest=None)
-
-        def select(launch: ModelLaunch | None) -> dict:
-            expected = launch or ModelLaunch()
-            if not manager.matches_loaded(IQ1S_TRIAL_ID, None, "cpu", launch=expected):
-                if not manager.restart(base, launch=launch):
-                    raise RuntimeError("Could not reconnect the model for the LAB comparison.")
-            props = manager.lab_model_props()
-            if "directional_steering" not in props or not expected.matches(props):
-                raise RuntimeError("LAB could not verify the active steering settings.")
-            return props
+        neutral = self._neutral_lab_launch(original)
 
         def run(step: str, launch: ModelLaunch, message: str) -> dict:
             trace.update(step, activity="connecting")
-            props = select(launch)
+            props = self._select_lab_launch(manager, base, launch)
             scale = launch.direction_scale or 0
             trace.update(step, activity="running", scale=scale)
 
@@ -2206,16 +2216,7 @@ class GuiRequestHandler(BaseHTTPRequestHandler):
                 review = run("review", neutral, goal_review_prompt(prompt, goal, trials))
             finally:
                 trace.update("restore", activity="connecting")
-                try:
-                    select(original)
-                except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as exc:
-                    # A failed restart may have relaunched the preceding trial.
-                    # Never leave that configuration active for regular chat.
-                    try:
-                        manager.disconnect_owned()
-                    except AdoptedServerError:
-                        pass
-                    raise RuntimeError("Could not restore the original model settings. Load the model again.") from exc
+                self._restore_lab_launch(manager, base, original)
 
             verdicts, winner = goal_verdicts(trials, review)
             recommendation = None
@@ -2228,6 +2229,34 @@ class GuiRequestHandler(BaseHTTPRequestHandler):
             trace.update("done")
             return {"trials": trials, "verdicts": verdicts, "inspection": inspection,
                     "recommendation": recommendation}
+
+    @staticmethod
+    def _neutral_lab_launch(original: ModelLaunch | None) -> ModelLaunch:
+        return replace(original or ModelLaunch(), direction_file=None, direction_scale=None,
+                       direction_sha256=None, direction_component=None, direction_bytes=None,
+                       lab_activation_digest=None)
+
+    @staticmethod
+    def _select_lab_launch(manager: ServerManager, base: list[str], launch: ModelLaunch | None) -> dict:
+        expected = launch or ModelLaunch()
+        if not manager.matches_loaded(IQ1S_TRIAL_ID, None, "cpu", launch=expected):
+            if not manager.restart(base, launch=launch):
+                raise RuntimeError("Could not reconnect the model for the LAB run.")
+        props = manager.lab_model_props()
+        if "directional_steering" not in props or not expected.matches(props):
+            raise RuntimeError("LAB could not verify the active steering settings.")
+        return props
+
+    def _restore_lab_launch(self, manager: ServerManager, base: list[str], original: ModelLaunch | None) -> None:
+        try:
+            self._select_lab_launch(manager, base, original)
+        except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as exc:
+            # A failed restart can leave the preceding trial loaded.
+            try:
+                manager.disconnect_owned()
+            except AdoptedServerError:
+                pass
+            raise RuntimeError("Could not restore the original model settings. Load the model again.") from exc
 
     def _save_lab_direction(self, state: GuiState) -> None:
         key = (self._read_json_body() or {}).get("draft")

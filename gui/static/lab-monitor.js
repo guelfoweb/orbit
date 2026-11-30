@@ -33,6 +33,7 @@ class OrbitLabMonitor {
             <p data-lab="measurement-range" class="dim"></p>
           </div>
           <div class="lab-stages" data-lab="stages" aria-label="Stages in execution order"></div>
+          <section class="lab-activation-details lab-activation-history" data-lab="activation-history" hidden aria-label="Activation history"></section>
           <section class="lab-activation-details" data-lab="activation-details" hidden aria-label="Measured activations">
             <h4>Measured activations <span data-lab="measured-stage"></span></h4>
             <div class="lab-hidden-chart">
@@ -62,6 +63,7 @@ class OrbitLabMonitor {
         </div>
       </section>`;
     this.nodes = Object.fromEntries([...root.querySelectorAll("[data-lab]")].map(node => [node.dataset.lab, node]));
+    this.historyChart = new OrbitActivationHistory(this.nodes["activation-history"]);
     this.nodes.scale.oninput = () => {
       this.nodes.follow.checked = false;
       this.renderStage();
@@ -75,12 +77,20 @@ class OrbitLabMonitor {
     this.polling = true;
     try {
       const query = new URLSearchParams({bank: this.bankId || "", sample: this.sample?.id || ""});
+      if (this.stage !== null) {
+        query.set("stage", String(this.stage));
+        if (this.history?.stage === this.stage) {
+          query.set("run", this.history.run);
+          query.set("cursor", String(this.history.end));
+        }
+      }
       const {trace} = await this.api(`/api/lab/progress?${query}`);
       if (!this.root.isConnected) return;
       if (trace?.id !== this.trace?.id) {
         this.liveBank = null;
         this.bankId = null;
         this.sample = null;
+        this.history = null;
       }
       this.trace = trace;
       if (trace?.inspection) {
@@ -88,6 +98,16 @@ class OrbitLabMonitor {
         this.bankId = trace.id;
       }
       if (trace?.activations) this.sample = trace.activations;
+      const delta = trace?.history;
+      if (delta && delta.stage === this.stage) {
+        const kept = this.history;
+        const append = kept?.stage === delta.stage && kept.run === trace.id && kept.end === delta.start;
+        if (!append || kept.oldest !== delta.oldest || delta.samples.length) {
+          const previous = append ? kept.samples.slice(delta.oldest - kept.oldest) : [];
+          this.history = {run: trace.id, stage: delta.stage, end: delta.end, oldest: delta.oldest,
+                          samples: [...previous, ...delta.samples]};
+        }
+      }
       this.renderTimeline();
       this.renderBank();
     } catch {
@@ -174,7 +194,12 @@ class OrbitLabMonitor {
         button.append(number, layer, measurements);
         button.setAttribute("aria-label", this.stageLabel(stage));
         button.title = this.stageLabel(stage);
-        button.onclick = () => { this.stage = item.index; this.renderStage(); this.renderMeasurements(); };
+        button.onclick = () => {
+          this.stage = item.index;
+          this.renderStage();
+          this.renderMeasurements();
+          void this.poll();
+        };
         stage.measurements = measurements;
         return button;
       }));
@@ -241,6 +266,8 @@ class OrbitLabMonitor {
 
   renderMeasurements() {
     const sample = this.visibleBank?.sha256 === this.liveBank?.sha256 ? this.sample : null;
+    const history = sample && this.history?.stage === this.stage ? this.history : null;
+    this.historyChart.update(history, history ? this.stageLabel(this.stages.get(this.stage)) : "");
     this.nodes["measurement-key"].hidden = !sample;
     this.nodes["activation-details"].hidden = !sample;
     if (this.drawnSample !== sample || this.drawnBank !== this.visibleBank) {

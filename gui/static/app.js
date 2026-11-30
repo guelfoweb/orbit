@@ -4,7 +4,7 @@ let labPage = location.pathname === "/lab";
 const $ = id => document.getElementById(id);
 const els = Object.fromEntries(Object.entries({conn:"conn-badge",model:"model-badge",tools:"tools-toggle",think:"reasoning-effort",reset:"reset-btn",stop:"stop-btn",transcript:"transcript",hint:"empty-hint",phase:"status-phase",progress:"status-progress",rate:"status-rate",context:"status-context",tokens:"status-tokens",prompt:"prompt",send:"send-btn",panel:"side-panel",panelContent:"panel-content",backdrop:"panel-backdrop",compactWrap:"compact-wrap",compactBtn:"compact-btn",compactMenu:"compact-menu"}).map(([k,v]) => [k,$(v)]));
 let localBusy = false, remoteBusy = false, connected = false, switching = false, generating = false, canDisconnect = false, disconnecting = false;
-let contextCapacity = 0, currentModelId = null, currentAccelerator = "cpu", polling = false, lastFocus = null;
+let contextCapacity = 0, currentModelId = null, currentAccelerator = "cpu", statusPoll = null, lastFocus = null;
 let nearBottom = true, historyPending = true, conversationEpoch = 0;
 let committedMessages=[], metricsSession=null, metricsWorkdir="";
 let reasoningRequired=false, backendThinking=false, effortSupported=false, settingsSaving=false, settingsEpoch=0, confirmedSettings=null;
@@ -17,6 +17,7 @@ const labResults = new Map();
 const labFiles = new Map();
 const labVariants = new Map();
 let labCustomDraft = "";
+let labCustomExpected = "";
 let labGoal = "";
 let labComparison = null;
 let repaintLab = null;
@@ -73,9 +74,13 @@ function syncControls() {
   els.panelContent.querySelectorAll(".model-row").forEach(syncModelRow);
   const customLabPrompt = $("lab-variant")?.value === "custom";
   if ($("lab-run")) $("lab-run").disabled = locked || !labReady() ||
-    (customLabPrompt && (Boolean(currentSteering) || !$("lab-prompt").value.trim()));
+    (customLabPrompt && !$("lab-prompt").value.trim());
   if ($("lab-build")) $("lab-build").disabled = locked || !labSteeringReady() || customLabPrompt;
-  if ($("lab-evaluate")) $("lab-evaluate").disabled = locked || !labSteeringReady() || customLabPrompt || !labGoal.trim();
+  if ($("lab-evaluate")) {
+    $("lab-evaluate").hidden = customLabPrompt;
+    $("lab-evaluate").disabled = locked || !labSteeringReady() || customLabPrompt || !labGoal.trim();
+    $("lab-run").classList.toggle("primary", customLabPrompt);
+  }
   if ($("lab-load")) {
     const model = $("lab-model");
     if (!model.dataset.touched && !model.value && [...model.options].some(option => option.value === currentModelId)) {
@@ -87,7 +92,7 @@ function syncControls() {
   for (const id of ["lab-experiment","lab-variant","lab-prompt","lab-model"]) {
     if ($(id)) $(id).disabled = locked;
   }
-  if ($("lab-goal")) $("lab-goal").disabled = locked || customLabPrompt;
+  if ($("lab-goal")) $("lab-goal").disabled = locked;
   if ($("lab-requirement")) $("lab-requirement").hidden = labReady();
   if ($("lab-run")) $("lab-run").textContent = currentSteering && !customLabPrompt ? "Run steered sample" : "Run baseline";
   if ($("lab-custom-help")) $("lab-custom-help").hidden = !customLabPrompt;
@@ -104,10 +109,12 @@ function syncControls() {
   $("attachment-help")?.classList.toggle("hidden",!uploads.length || documentTools());
   if (!locked) els.phase.textContent = connected ? "Ready":"No model loaded";
 }
-async function refreshStatus() {
-  if (polling) return;
+function refreshStatus() {
+  if (!statusPoll) statusPoll = readStatus().finally(() => { statusPoll = null; });
+  return statusPoll;
+}
+async function readStatus() {
   const statusSettingsEpoch=settingsEpoch;
-  polling = true;
   try {
     const data = await api("/api/status");
     toolChoices = data.tool_choices || {};
@@ -176,7 +183,7 @@ async function refreshStatus() {
     connected = false;canDisconnect = false;
     els.conn.textContent = "Interface offline";
     els.conn.className = "badge off";
-  } finally {polling = false;syncControls();}
+  } finally {syncControls();}
 }
 function reflectSettings(settings) {
   confirmedSettings={...settings};backendThinking=Boolean(settings.think);
@@ -477,7 +484,7 @@ async function showLab() {
         <div>
           <h3><label for="lab-prompt">Test prompt</label></h3>
           <textarea id="lab-prompt" class="lab-prompt" rows="4" maxlength="2000" aria-describedby="lab-custom-help"></textarea>
-          <p id="lab-custom-help" class="dim" hidden>Custom prompts run with steering off. Set the scale to 0 in Models to run the baseline.</p>
+          <p id="lab-custom-help" class="dim" hidden>Select Run baseline to run this prompt with steering off. Orbit restores the previous settings after the run.</p>
         </div>
         <div>
           <h3><label for="lab-goal">Expected result</label></h3>
@@ -495,7 +502,7 @@ async function showLab() {
       <div id="lab-manual-results">
         <p id="lab-match" class="notice-banner" hidden>Startup settings changed between runs. Match them in Models to compare steering alone.</p>
         <div id="lab-results" class="lab-results">
-          <section><h3>Response without steering</h3><div id="lab-baseline"></div></section>
+          <section><h3>Response without steering</h3><p id="lab-baseline-expected" class="dim" hidden></p><div id="lab-baseline"></div></section>
           <section id="lab-active-result"><h3>Response with steering</h3><div id="lab-steered"></div></section>
         </div>
       </div>
@@ -550,6 +557,14 @@ async function showLab() {
       const bank = custom ? null : labFiles.get(labSelection);
       const direction = bank?.direction;
       if (updatePrompt) prompt.value = custom ? labCustomDraft : experiment.samples[selected].prompt;
+      const expected = custom ? labCustomExpected : labGoal;
+      if (goal.value !== expected) goal.value = expected;
+      $("lab-goal-help").textContent = custom
+        ? "Optional note shown with your baseline response. Select a guided prompt to compare steering scales against an expected result."
+        : "Describe the outcome Inkling should check when comparing steering scales.";
+      const expectedNote = $("lab-baseline-expected");
+      expectedNote.hidden = !custom || !result.baseline || !expected.trim();
+      expectedNote.textContent = expectedNote.hidden ? "" : `Expected result — ${expected.trim()}`;
       $("lab-active-result").hidden = custom;
       $("lab-results").classList.toggle("baseline-only", custom);
       renderResult("lab-baseline",result.baseline);
@@ -647,13 +662,15 @@ async function showLab() {
       $("lab-feedback").textContent = "";
       if (variant.value !== "custom") {
         labVariants.set(labSelection, "custom");
-        render(false);
-      } else {
-        renderResult("lab-baseline", null);
-        syncControls();
       }
+      render(false);
     };
-    goal.oninput = () => { labGoal = goal.value; $("lab-feedback").textContent = ""; render(false); };
+    goal.oninput = () => {
+      if (variant.value === "custom") labCustomExpected = goal.value;
+      else labGoal = goal.value;
+      $("lab-feedback").textContent = "";
+      render(false);
+    };
     $("lab-models").onclick = () => { if (!busy()) void showModels(); };
     const labAction = async (message, action) => {
       const feedback = $("lab-feedback");
@@ -662,6 +679,8 @@ async function showLab() {
       feedback.textContent = message;
       try {
         const done = await action();
+        // A poll started during a temporary LAB launch may hold stale status.
+        if (statusPoll) await statusPoll;
         await refreshStatus();
         if (epoch === panelEpoch) {
           feedback.textContent = done;
@@ -684,10 +703,12 @@ async function showLab() {
       const experiment = labSelection;
       const selected = labVariants.get(experiment) ?? 0;
       const custom = selected === "custom";
-      if (custom && (build || currentSteering || !labCustomDraft.trim())) return;
+      if (custom && (build || !labCustomDraft.trim())) return;
       const payload = {experiment,variant:selected,...(custom ? {prompt:labCustomDraft} : {})};
       const key = resultKey(experiment, selected);
-      await labAction(build ? "Capturing FFN activations and reconnecting the model…" : "Running the sample…", async () => {
+      const message = build ? "Capturing FFN activations and reconnecting the model…" :
+        custom && currentSteering ? "Pausing steering for this baseline and restoring it afterward…" : "Running the sample…";
+      await labAction(message, async () => {
         const result = await api(build ? "/api/lab/build" : "/api/lab/run", payload);
         if (build) labFiles.set(experiment,result);
         else if (!custom || payload.prompt === labCustomDraft) {

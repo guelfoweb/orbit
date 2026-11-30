@@ -267,6 +267,12 @@ a { color: var(--green); text-underline-offset: 3px; }
 .lab-activation-details { margin-top: 15px; padding: 12px; border: 1px solid var(--line); border-radius: 8px; }
 .lab-activation-details h4 { margin: 0 0 7px; }
 .lab-activation-details h4 span { font-size: 12px; font-weight: normal; color: var(--dim); }
+.lab-activation-history .lab-controls label { min-width: min(185px,100%); }
+.lab-activation-history canvas { display: block; width: 100%; height: auto; cursor: crosshair; }
+.lab-history-cursor { display: flex; align-items: center; gap: 10px; font-size: 12px; }
+.lab-history-cursor input { flex: 1; min-width: 0; accent-color: var(--focus); }
+.lab-history-reading { margin: 8px 0 0; color: var(--fg); font-size: 13px; font-variant-numeric: tabular-nums; }
+#lab-baseline-expected { white-space: pre-wrap; overflow-wrap: anywhere; }
 .lab-map-details { display: grid; grid-template-columns: minmax(190px,1fr) minmax(0,2fr); gap: 18px; margin-top: 16px; }
 .lab-projection h4 { margin: 0 0 8px; }
 .lab-scale { display: grid; align-items: center; grid-template-columns: auto minmax(70px,1fr) 4ch; gap: 6px; margin-top: 9px; font-size: 12px; }
