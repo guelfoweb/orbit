@@ -31,8 +31,10 @@ An externally started server keeps ownership of its model.
 
 In a GUI-managed server, open **Models** and select **Configure** beside the
 model. Choose the device below the model name. For CPU, the form allows thread
-counts and CPU weight repacking. On IQ1_S it also accepts a local direction
-file and a scale. Use an absolute path or a path relative to the workspace.
+counts and CPU weight repacking. The form displays the configured defaults.
+On IQ1_S, use **Choose file** to import a direction into the workspace or
+enter an absolute or workspace-relative path. Set the steering scale before
+applying the configuration.
 Select **Apply settings** or **Load model** to start the server with those
 options. The browser remembers the configuration after a successful load.
 Intel GPU uses its tuned startup profile.
