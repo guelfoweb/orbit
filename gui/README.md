@@ -87,6 +87,10 @@ judgment, and restoration. **Save direction** writes a proposed bank to your
 workspace on request. **Open in Models** fills in the path and suggested scale.
 Evaluation restores the original startup settings and keeps the conversation.
 
+The LAB API accepts a typed `prompt` for `POST /api/lab/run`. For
+`POST /api/lab/evaluate`, also send `expected_result` and the selected
+`scales`. `GET /api/lab` lists the prompts eligible for scale evaluation.
+
 Select a stage to see its physical layer, loop pass and eight largest signed
 coefficients. The map shows the change per unit of projection at the live
 or previewed scale. During generation, the measured projection, activation RMS

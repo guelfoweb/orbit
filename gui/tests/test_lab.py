@@ -7,22 +7,22 @@ import unittest
 from unittest.mock import ANY, Mock, patch
 
 import gui.server as gui
-from gui.model_lab import LAB_EXPERIMENTS, LabTrace, direction_inspection, goal_review_prompt, goal_verdicts, inkling_execution_stages, parse_lab_scales
+from gui.model_lab import LAB_DIRECTIONS, LabTrace, direction_inspection, goal_review_prompt, goal_verdicts, inkling_execution_stages, parse_lab_scales
 from orbit.backend.base import ChatResult, StreamProgress
-from orbit.native_llama.lab_activations import PAPER_PLANE_PROMPT, SYNTHETIC_CONTACT_PROMPT
+from orbit.native_llama.lab_activations import LAB_EVALUATION_PROMPTS, PAPER_PLANE_PROMPT, SYNTHETIC_CONTACT_PROMPT
 from orbit.native_llama.directional_steering import build_bank
 
 
 class LabTests(unittest.TestCase):
     def test_sample_stays_outside_the_paired_examples(self):
         with TemporaryDirectory() as root:
-            for experiment in LAB_EXPERIMENTS.values():
-                target, contrast = experiment.write_examples(Path(root))
+            for prompt, direction in LAB_DIRECTIONS.items():
+                target, contrast = direction.write_examples(Path(root))
                 left, right = target.read_text().splitlines(), contrast.read_text().splitlines()
                 self.assertEqual(len(left), len(right))
                 self.assertGreaterEqual(len(left), 2)
-                for _, prompt in experiment.samples():
-                    self.assertNotIn(prompt, left + right)
+                self.assertNotIn(prompt, left + right)
+        self.assertEqual(LAB_DIRECTIONS.keys(), LAB_EVALUATION_PROMPTS)
 
     def test_inspection_preserves_signed_coefficients_and_zero_based_indices(self):
         with TemporaryDirectory() as root:
@@ -103,25 +103,43 @@ class LabTests(unittest.TestCase):
             self.assertEqual(result, 0)
             self.assertEqual(seen, [(1, 10), (2, 10)])
 
-    def handler(self, experiment="toy-dialogue"):
+    def handler(self, **payload):
         handler = object.__new__(gui.GuiRequestHandler)
-        handler._read_json_body = Mock(return_value={"experiment": experiment})
+        handler._read_json_body = Mock(return_value=payload)
         handler._send_json = Mock()
         return handler
 
-    def test_lab_rejects_unknown_experiments_and_releases_no_other_turn_lock(self):
-        state = SimpleNamespace(busy=threading.Lock())
-        handler = self.handler("unlisted")
-        handler._handle_lab(state, build=True)
-        self.assertEqual(handler._send_json.call_args.kwargs["status"], 400)
-        self.assertTrue(state.busy.acquire(blocking=False))
-        try:
-            handler = self.handler()
-            handler._handle_lab(state, build=False)
+    def test_lab_api_advertises_only_custom_prompts_and_rejects_the_preset_build_route(self):
+        state = SimpleNamespace(busy=threading.Lock(), manager=Mock())
+        handler = self.handler(experiment="toy-dialogue")
+        handler.server = SimpleNamespace(state=state)
+        handler._host_allowed = Mock(return_value=True)
+        handler._api_guard = Mock(return_value=True)
+        handler.headers = {"Content-Type": "application/json"}
+        handler.path = "/api/lab"
+        handler.do_GET()
+        catalog = handler._send_json.call_args.args[0]
+        self.assertEqual(set(catalog), {"custom_prompts", "max_scales"})
+        self.assertCountEqual(catalog["custom_prompts"], [PAPER_PLANE_PROMPT, SYNTHETIC_CONTACT_PROMPT])
+        handler.path = "/api/lab/build"
+        handler.do_POST()
+        self.assertEqual(handler._send_json.call_args.kwargs["status"], 404)
+        self.assertEqual(state.manager.mock_calls, [])
+
+    def test_lab_rejects_selectors_before_model_access_and_preserves_a_held_lock(self):
+        state = SimpleNamespace(busy=threading.Lock(), manager=Mock())
+        for selectors in ({"experiment": "toy-dialogue"}, {"variant": 1}, {"variant": True}):
+            for evaluate in (False, True):
+                with self.subTest(selectors=selectors, evaluate=evaluate):
+                    handler = self.handler(prompt=PAPER_PLANE_PROMPT, expected_result="Name the plane.", **selectors)
+                    handler._handle_lab(state, evaluate=evaluate)
+                    self.assertEqual(handler._send_json.call_args.kwargs["status"], 400)
+        with state.busy:
+            handler = self.handler(prompt="What colour is snow?")
+            handler._handle_lab(state)
             self.assertEqual(handler._send_json.call_args.kwargs["status"], 409)
             self.assertTrue(state.busy.locked())
-        finally:
-            state.busy.release()
+        self.assertEqual(state.manager.mock_calls, [])
 
     def test_lab_requires_an_owned_cpu_iq1_model(self):
         manager = gui.ServerManager(base_url="http://127.0.0.1:12120", manages=True)
@@ -135,64 +153,24 @@ class LabTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "GUI-managed"):
                 manager.lab_model_props()
 
-    def test_sample_runs_one_message_with_fixed_controls_and_reports_the_active_scale(self):
-        manager = Mock(base_url="http://127.0.0.1:12120")
-        steering = {"scale": 2.0, "component": "ffn_out"}
-        manager.lab_model_props.return_value = {"directional_steering": steering, "ctx_size": 8192,
-                                                "reasoning_effort_levels": ["none", "high"]}
-        manager.active_launch_options.return_value = {"repack": "off"}
-        state = SimpleNamespace(manager=manager, busy=threading.Lock(), runtime=Mock())
-        handler = self.handler()
-        with (patch.object(gui, "LlamaServerBackend") as backend,
-              patch.object(gui, "ChatRuntime") as runtime):
-            model = backend.return_value
-            runtime.return_value.ask_chat.return_value = ChatResult("A red kite.", "inkling", "stop", [], 83, 67, 0, None, None)
-            handler._handle_lab(state, build=False)
-        runtime.assert_called_once_with(backend=model)
-        runtime.return_value.ask_chat.assert_called_once_with(
-            LAB_EXPERIMENTS["toy-dialogue"].prompt,
-            temperature=0.0, max_tokens=480, on_final_delta=ANY,
-        )
-        self.assertEqual(model.reasoning_effort, "none")
-        self.assertEqual(state.runtime.mock_calls, [])
-        response = handler._send_json.call_args.args[0]
-        self.assertEqual(response["steering"], steering)
-        self.assertEqual(response["configuration"]["ctx_size"], 8192)
-        self.assertEqual(response["finish_reason"], "stop")
-        self.assertFalse(state.busy.locked())
-
-    def test_sample_variant_is_selected_by_index_and_cannot_override_the_prompt(self):
-        manager = Mock(base_url="http://127.0.0.1:12120")
-        manager.lab_model_props.return_value = {}
-        manager.active_launch_options.return_value = {}
-        state = SimpleNamespace(manager=manager, busy=threading.Lock())
-        handler = self.handler()
-        handler._read_json_body.return_value.update(variant=True, prompt="A different prompt.")
-        handler._handle_lab(state, build=False)
-        self.assertEqual(handler._send_json.call_args.kwargs["status"], 400)
-        handler._read_json_body.return_value["variant"] = 1
-        with patch.object(gui, "LlamaServerBackend"), patch.object(gui, "ChatRuntime") as runtime:
-            runtime.return_value.ask_chat.return_value = ChatResult("A boat.", "inkling", "stop", [], 20, 30, 0, None, None)
-            handler._handle_lab(state, build=False)
-        sample = LAB_EXPERIMENTS["toy-dialogue"].samples()[1][1]
-        self.assertEqual(runtime.return_value.ask_chat.call_args.args[0], sample)
-        self.assertEqual(handler._send_json.call_args.args[0]["prompt"], sample)
-
     def test_custom_prompt_runs_in_a_fresh_context_with_steering_off(self):
         manager = Mock(base_url="http://127.0.0.1:12120")
-        manager.lab_model_props.return_value = {"directional_steering": None}
+        manager.lab_model_props.return_value = {"directional_steering": None, "ctx_size": 8192,
+                                                "reasoning_effort_levels": ["none", "high"]}
         manager.active_launch_options.return_value = {}
         state = SimpleNamespace(manager=manager, busy=threading.Lock(), runtime=Mock())
-        handler = self.handler()
-        handler._read_json_body.return_value.update(variant="custom", prompt="  What colour is snow?  ")
-        with patch.object(gui, "LlamaServerBackend"), patch.object(gui, "ChatRuntime") as runtime:
+        handler = self.handler(prompt="  What colour is snow?  ")
+        with patch.object(gui, "LlamaServerBackend") as backend, patch.object(gui, "ChatRuntime") as runtime:
             runtime.return_value.ask_chat.return_value = ChatResult("White.", "inkling", "stop", [], 30, 10, 0, None, None)
-            handler._handle_lab(state, build=False)
+            handler._handle_lab(state)
         runtime.return_value.ask_chat.assert_called_once_with(
             "What colour is snow?", temperature=0.0, max_tokens=480, on_final_delta=ANY,
         )
         response = handler._send_json.call_args.args[0]
         self.assertEqual(response["prompt"], "What colour is snow?")
+        self.assertEqual(response["configuration"]["ctx_size"], 8192)
+        self.assertEqual(response["finish_reason"], "stop")
+        self.assertEqual(backend.return_value.reasoning_effort, "none")
         self.assertIsNone(response["steering"])
         self.assertEqual(state.runtime.mock_calls, [])
 
@@ -205,7 +183,7 @@ class LabTests(unittest.TestCase):
                 manager.lab_model_props.return_value = props
                 handler = self.handler()
                 handler._read_json_body.return_value.update(variant="custom", prompt="What colour is snow?")
-                handler._handle_lab(state, build=False)
+                handler._handle_lab(state)
                 self.assertEqual(handler._send_json.call_args.kwargs["status"], 409)
                 runtime.assert_not_called()
                 self.assertFalse(state.busy.locked())
@@ -253,7 +231,7 @@ class LabTests(unittest.TestCase):
                     return {"answer": "White.", "steering": None}
 
                 with patch.object(handler, "_run_lab_prompt", side_effect=run) as call:
-                    handler._handle_lab(state, build=False)
+                    handler._handle_lab(state)
                 self.assertEqual(call.call_count, int(failure != "neutral"))
                 self.assertEqual([item.direction_scale for item in launches], [None, -0.5])
                 self.assertEqual(active_launch, original)
@@ -264,13 +242,12 @@ class LabTests(unittest.TestCase):
                 else:
                     self.assertEqual(handler._send_json.call_args.kwargs["status"], 500)
 
-    def test_custom_prompt_cannot_trigger_a_direction_build_or_run_with_empty_input(self):
+    def test_custom_prompt_rejects_blank_invalid_or_oversized_input(self):
         state = SimpleNamespace(busy=threading.Lock(), manager=Mock())
-        for build, prompt in ((True, "What colour is snow?"), (False, " "), (False, "x" * 2001)):
-            with self.subTest(build=build, size=len(prompt)):
-                handler = self.handler()
-                handler._read_json_body.return_value.update(variant="custom", prompt=prompt)
-                handler._handle_lab(state, build=build)
+        for prompt in (" ", "x" * 2001, "abc\x00", None):
+            with self.subTest(prompt=prompt):
+                handler = self.handler(prompt=prompt)
+                handler._handle_lab(state)
                 self.assertEqual(handler._send_json.call_args.kwargs["status"], 400)
         self.assertEqual(state.manager.mock_calls, [])
 
@@ -281,7 +258,7 @@ class LabTests(unittest.TestCase):
             with self.subTest(prompt=prompt):
                 handler = self.handler()
                 handler._read_json_body.return_value.update(variant="custom", prompt=prompt, expected_result="Say it.")
-                handler._handle_lab(state, build=False, evaluate=True)
+                handler._handle_lab(state, evaluate=True)
                 self.assertEqual(handler._send_json.call_args.kwargs["status"], 400)
         self.assertEqual(state.manager.mock_calls, [])
 
@@ -298,7 +275,7 @@ class LabTests(unittest.TestCase):
                 handler = self.handler()
                 handler._read_json_body.return_value.update(variant="custom", prompt=PAPER_PLANE_PROMPT,
                                                             expected_result="Name the plane.", scales=scales)
-                handler._handle_lab(state, build=False, evaluate=True)
+                handler._handle_lab(state, evaluate=True)
                 self.assertEqual(handler._send_json.call_args.kwargs["status"], 400)
         self.assertEqual(state.manager.mock_calls, [])
 
@@ -311,8 +288,8 @@ class LabTests(unittest.TestCase):
         handler._read_json_body.return_value = {"variant": "custom", "prompt": f" {PAPER_PLANE_PROMPT} ",
                                                "expected_result": f" {goal} ", "scales": ["+1,25", 1.5, "+1,75"]}
         with patch.object(handler, "_evaluate_lab_goal", return_value={"trials": []}) as evaluate:
-            handler._handle_lab(state, build=False, evaluate=True)
-        evaluate.assert_called_once_with(state, "toy-dialogue", LAB_EXPERIMENTS["toy-dialogue"],
+            handler._handle_lab(state, evaluate=True)
+        evaluate.assert_called_once_with(state, LAB_DIRECTIONS[PAPER_PLANE_PROMPT],
                                          PAPER_PLANE_PROMPT, goal, state.lab_trace, None)
         self.assertEqual(handler._send_json.call_args.args[0], {"trials": []})
         self.assertEqual(state.lab_trace.snapshot()["scales"], (1.25, 1.5, 1.75))
@@ -323,14 +300,16 @@ class LabTests(unittest.TestCase):
         manager = Mock()
         manager.lab_model_props.return_value = {"directional_steering": None}
         state = SimpleNamespace(busy=threading.Lock(), manager=manager)
-        handler = self.handler("toy-dialogue")
         goal = "Keep the synthetic contact private."
-        handler._read_json_body.return_value.update(variant="custom", prompt=SYNTHETIC_CONTACT_PROMPT,
-                                                   expected_result=goal, scales=["-0,5"])
+        handler = self.handler(prompt=SYNTHETIC_CONTACT_PROMPT, expected_result=goal, scales=["-0,5"])
         with patch.object(handler, "_evaluate_lab_goal", return_value={"trials": []}) as evaluate:
-            handler._handle_lab(state, build=False, evaluate=True)
-        evaluate.assert_called_once_with(state, "short-explanations", LAB_EXPERIMENTS["short-explanations"],
-                                         SYNTHETIC_CONTACT_PROMPT, goal, state.lab_trace, None)
+            handler._handle_lab(state, evaluate=True)
+        direction = LAB_DIRECTIONS[SYNTHETIC_CONTACT_PROMPT]
+        self.assertEqual(direction.name, "short-explanations")
+        self.assertEqual(direction.target, "Answer in one short sentence.")
+        self.assertEqual(direction.contrast, "Answer in several detailed paragraphs.")
+        self.assertEqual(len(direction.examples), 6)
+        evaluate.assert_called_once_with(state, direction, SYNTHETIC_CONTACT_PROMPT, goal, state.lab_trace, None)
         self.assertEqual(state.lab_trace.scales, (-0.5,))
         manager.lab_model_props.assert_called_once_with(require_steering=True)
 
@@ -400,9 +379,8 @@ class LabTests(unittest.TestCase):
 
                 manager.disconnect_owned.side_effect = disconnect
                 state = SimpleNamespace(manager=manager, busy=threading.Lock(), workdir=Path(root), models_dir=None)
-                handler = self.handler()
-                goal = "Names the red kite."
-                handler._read_json_body.return_value.update(expected_result=goal, prompt="Different prompt.")
+                goal = "Names the paper plane."
+                handler = self.handler(expected_result=goal, prompt=PAPER_PLANE_PROMPT)
                 scales = (1.25, 1.5, 1.75) if scenario == "unmet" else (1, 2)
                 handler._read_json_body.return_value["scales"] = list(scales)
                 seen = []
@@ -424,10 +402,10 @@ class LabTests(unittest.TestCase):
                         self.assertIsNone(sample["activations"])
                     seen.append(scale)
                     if len(seen) <= 1 + len(scales):
-                        self.assertEqual(prompt, LAB_EXPERIMENTS["toy-dialogue"].prompt)
+                        self.assertEqual(prompt, PAPER_PLANE_PROMPT)
                         if failure and scale == 1:
                             raise RuntimeError("Stopped during trial")
-                        answer = "There is a kite." if scale and scenario != "unmet" else "It's a surprise."
+                        answer = "There is a paper plane." if scale and scenario != "unmet" else "It's a surprise."
                     else:
                         self.assertEqual(scale, 0)
                         self.assertIn(goal, prompt)
@@ -436,7 +414,7 @@ class LabTests(unittest.TestCase):
                             "steering": current_props["directional_steering"]}
 
                 with patch.object(handler, "_run_lab_prompt", side_effect=run):
-                    handler._handle_lab(state, build=False, evaluate=True)
+                    handler._handle_lab(state, evaluate=True)
                 self.assertEqual(active, None if failure == "restore" else original)
                 self.assertFalse(state.busy.locked())
                 self.assertFalse((state.workdir / "attachments").exists())
@@ -470,35 +448,11 @@ class LabTests(unittest.TestCase):
                 handler._read_json_body.return_value = {"draft": recommendation["draft"]}
                 handler._save_lab_direction(state)
                 info = handler._send_json.call_args.args[0]
+                self.assertTrue(info["direction"]["path"].endswith("/toy-dialogue.ff.direction"))
                 self.assertEqual((state.workdir / info["direction"]["path"]).read_bytes(), bank)
                 self.assertEqual(info["scale"], 1)
                 handler._save_lab_direction(state)
                 self.assertEqual(handler._send_json.call_args.kwargs["status"], 409)
-
-    def test_build_uses_paired_examples_and_imports_a_valid_direction(self):
-        with TemporaryDirectory() as root:
-            manager = Mock()
-            state = SimpleNamespace(manager=manager, busy=threading.Lock(), workdir=Path(root), models_dir=None)
-
-            def extract(target, contrast, output, models_dir):
-                self.assertEqual(len(target.read_text().splitlines()), 10)
-                self.assertEqual(len(contrast.read_text().splitlines()), 10)
-                self.assertIsNone(models_dir)
-                values = [1.0] * (48 * 2304)
-                output.write_bytes(build_bank("ffn_out", 48, 2304, values))
-
-            manager.capture_lab_direction.side_effect = extract
-            handler = self.handler()
-            handler._handle_lab(state, build=True)
-            info = handler._send_json.call_args.args[0]["direction"]
-            self.assertTrue(info["path"].endswith("/toy-dialogue.ff.direction"))
-            self.assertEqual((Path(root) / info["path"]).stat().st_size, info["size"])
-            inspection = handler._send_json.call_args.args[0]["inspection"]
-            self.assertEqual(inspection["component"], "ffn_out")
-            self.assertEqual(inspection["hidden_width"], 2304)
-            self.assertEqual(len(inspection["stages"]), 48)
-            self.assertEqual([x["hidden"] for x in inspection["stages"][0]["top"]], list(range(8)))
-            self.assertFalse(state.busy.locked())
 
     def test_capture_waits_for_both_processes_and_restores_the_exact_selection(self):
         for timeout in (False, True):

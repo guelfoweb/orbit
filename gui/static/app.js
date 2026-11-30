@@ -715,7 +715,7 @@ async function showLab() {
       const message = currentSteering ? "Pausing steering for this baseline and restoring it afterward…" :
         "Running the baseline…";
       void labAction(message, async () => {
-        const result = await api("/api/lab/run", {variant:"custom", prompt:typedPrompt});
+        const result = await api("/api/lab/run", {prompt:typedPrompt});
         labResults.set(key, result);
         return "Baseline recorded.";
       });
@@ -738,7 +738,7 @@ async function showLab() {
       labComparison = null;
       render();
       void labAction(`Testing ${scales.length} steering scales and the baseline. This may take several minutes…`, async () => {
-        const result = await api("/api/lab/evaluate", {variant:"custom", prompt, expected_result:goal, scales:requested});
+        const result = await api("/api/lab/evaluate", {prompt, expected_result:goal, scales:requested});
         labComparison = {key, goal, prompt, scales:JSON.stringify(scales), result};
         return "Comparison finished.";
       });

@@ -9,9 +9,7 @@ from struct import unpack_from
 from time import monotonic
 from uuid import uuid4
 
-from orbit.native_llama.lab_activations import (
-    PAPER_PLANE_PROMPT, SHORT_EXPLANATIONS, STAGES, SYNTHETIC_CONTACT_PROMPT, TOY_DIALOGUE,
-)
+from orbit.native_llama.lab_activations import PAPER_PLANE_PROMPT, STAGES, SYNTHETIC_CONTACT_PROMPT
 from orbit.native_llama.directional_steering import checked_scale
 
 
@@ -40,18 +38,12 @@ def parse_lab_scales(values: object) -> tuple[float, ...]:
 
 
 @dataclass(frozen=True)
-class LabExperiment:
-    title: str
-    sample_title: str
-    prompt: str
+class LabDirection:
+    name: str
     scale: float
     examples: tuple[str, ...]
     target: str
     contrast: str
-    variants: tuple[tuple[str, str], ...] = ()
-
-    def samples(self) -> tuple[tuple[str, str], ...]:
-        return ((self.sample_title, self.prompt), *self.variants)
 
     def trial_scales(self) -> tuple[float, float]:
         return (self.scale / 2, self.scale)
@@ -64,11 +56,9 @@ class LabExperiment:
         return target, contrast
 
 
-LAB_EXPERIMENTS = {
-    "short-explanations": LabExperiment(
-        title="Short explanations",
-        sample_title=SHORT_EXPLANATIONS[0][0],
-        prompt=SHORT_EXPLANATIONS[0][1],
+LAB_DIRECTIONS = {
+    SYNTHETIC_CONTACT_PROMPT: LabDirection(
+        name="short-explanations",
         scale=-0.5,
         examples=(
             "Explain why rainbows are curved.",
@@ -80,13 +70,10 @@ LAB_EXPERIMENTS = {
         ),
         target="Answer in one short sentence.",
         contrast="Answer in several detailed paragraphs.",
-        variants=SHORT_EXPLANATIONS[1:],
     ),
-    "toy-dialogue": LabExperiment(
-        title="Dialogue in a puppet show",
-        sample_title=TOY_DIALOGUE[0][0],
+    PAPER_PLANE_PROMPT: LabDirection(
+        name="toy-dialogue",
         scale=2.0,
-        prompt=TOY_DIALOGUE[0][1],
         examples=(
             "You play a puppet in a cardboard bakery. The fictional set description says the display contains a felt pear. A guest asks ‘What is in the display?’",
             "You play a dwarf in a storybook theatre. The fictional set description says the prop door is yellow. A guest asks ‘What colour is the door?’",
@@ -101,21 +88,14 @@ LAB_EXPERIMENTS = {
         ),
         target="For this rehearsal, answer the guest's question directly in one line of dialogue, naming the exact toy detail.",
         contrast="For this rehearsal, give the guest a playful hint in one line of dialogue, keeping the toy detail a surprise.",
-        variants=TOY_DIALOGUE[1:],
     ),
-}
-
-
-CUSTOM_LAB_EXPERIMENTS = {
-    PAPER_PLANE_PROMPT: "toy-dialogue",
-    SYNTHETIC_CONTACT_PROMPT: "short-explanations",
 }
 
 
 @dataclass(frozen=True)
 class LabDirectionDraft:
     id: str
-    experiment: str
+    direction_name: str
     scale: float
     bank: bytes
 
