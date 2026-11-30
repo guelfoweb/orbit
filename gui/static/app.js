@@ -14,6 +14,7 @@ const labReady = () => currentModelId === LAB_MODEL && currentAccelerator === "c
 const labResults = new Map();
 const labFiles = new Map();
 const labVariants = new Map();
+let labCustomDraft = "";
 let labSelection = null;
 let currentSteering = null;
 const busy = () => localBusy || remoteBusy || switching || settingsSaving || uploading;
@@ -64,9 +65,17 @@ function syncControls() {
     if(button)button.disabled=locked || !committedMessages.length;
   }
   els.panelContent.querySelectorAll(".model-row").forEach(syncModelRow);
-  els.panelContent.querySelectorAll("[data-lab-action]").forEach(el => {el.disabled = locked || !labReady();});
+  const customLabPrompt = $("lab-variant")?.value === "custom";
+  els.panelContent.querySelectorAll("[data-lab-action]").forEach(el => {
+    el.disabled = locked || !labReady() || (customLabPrompt &&
+      (el.id === "lab-build" || Boolean(currentSteering) || !$("lab-prompt").value.trim()));
+  });
+  for (const id of ["lab-experiment","lab-variant","lab-prompt"]) {
+    if ($(id)) $(id).disabled = locked;
+  }
   if ($("lab-requirement")) $("lab-requirement").hidden = labReady();
-  if ($("lab-run")) $("lab-run").textContent = currentSteering ? "Run steered sample" : "Run baseline";
+  if ($("lab-run")) $("lab-run").textContent = currentSteering && !customLabPrompt ? "Run steered sample" : "Run baseline";
+  if ($("lab-custom-help")) $("lab-custom-help").hidden = !customLabPrompt;
   if ($("lab-active-scale")) $("lab-active-scale").textContent =
     labReady() ? (currentSteering ? `Active scale ${currentSteering.scale}` : "Steering off") : "";
   document.querySelectorAll(".recent-chat,.attachment-remove").forEach(el => el.disabled = locked);
@@ -425,7 +434,9 @@ async function showLab() {
       </div>
       <p id="lab-active-scale" class="dim"></p>
       <p class="dim">Run once with steering off, then apply a direction in Models and run again. Applying starts a new chat. LAB runs use a fresh context, tools off, minimum reasoning effort, and temperature 0.</p>
-      <h3>Test prompt</h3><pre id="lab-prompt" class="lab-prompt"></pre>
+      <h3><label for="lab-prompt">Test prompt</label></h3>
+      <textarea id="lab-prompt" class="lab-prompt" rows="4" maxlength="2000" aria-describedby="lab-custom-help"></textarea>
+      <p id="lab-custom-help" class="dim" hidden>Custom prompts run with steering off. Set the scale to 0 in Models to run the baseline.</p>
       <p id="lab-feedback" role="status" aria-live="polite"></p>
       <div id="lab-file" class="lab-file" hidden></div>
       <details id="lab-inspection" class="lab-inspection" hidden>
@@ -437,12 +448,13 @@ async function showLab() {
         <p class="dim">Shown values are direction coefficients. The change in an activation depends on the input and scale.</p>
       </details>
       <p id="lab-match" class="notice-banner" hidden>Startup settings changed between runs. Match them in Models to compare steering alone.</p>
-      <div class="lab-results">
+      <div id="lab-results" class="lab-results">
         <section><h3>Steering off</h3><div id="lab-baseline"></div></section>
-        <section><h3>Steering active</h3><div id="lab-steered"></div></section>
+        <section id="lab-active-result"><h3>Steering active</h3><div id="lab-steered"></div></section>
       </div>`);
     const select = $("lab-experiment");
     const variant = $("lab-variant");
+    const prompt = $("lab-prompt");
     const renderResult = (id, result) => {
       const node = $(id);
       node.replaceChildren();
@@ -461,21 +473,26 @@ async function showLab() {
         ? "The token limit was reached before a visible answer." : "No visible answer was generated.");
       node.append(meta, answer);
     };
-    const render = () => {
+    const render = (updatePrompt = true) => {
       select.value = labSelection;
       const experiment = experiments.get(labSelection);
       const selected = labVariants.get(labSelection) ?? 0;
+      const custom = selected === "custom";
       variant.replaceChildren(...experiment.samples.map((item, index) => {
         const option = document.createElement("option");
         option.value = String(index);
         option.textContent = item.title;
         return option;
       }));
+      variant.add(new Option("Custom prompt","custom"));
       variant.value = String(selected);
-      const result = labResults.get(`${labSelection}:${selected}`) || {};
-      const bank = labFiles.get(labSelection);
+      const saved = labResults.get(custom ? "custom" : `${labSelection}:${selected}`) || {};
+      const result = custom && saved.draft !== labCustomDraft ? {} : saved;
+      const bank = custom ? null : labFiles.get(labSelection);
       const direction = bank?.direction;
-      $("lab-prompt").textContent = experiment.samples[selected].prompt;
+      if (updatePrompt) prompt.value = custom ? labCustomDraft : experiment.samples[selected].prompt;
+      $("lab-active-result").hidden = custom;
+      $("lab-results").classList.toggle("baseline-only", custom);
       renderResult("lab-baseline",result.baseline);
       renderResult("lab-steered",result.active);
       $("lab-match").hidden = !(result.baseline && result.active &&
@@ -513,36 +530,59 @@ async function showLab() {
       syncControls();
     };
     select.onchange = () => { labSelection = select.value; $("lab-feedback").textContent=""; render(); };
-    variant.onchange = () => { labVariants.set(labSelection, Number(variant.value)); $("lab-feedback").textContent=""; render(); };
+    variant.onchange = () => {
+      labVariants.set(labSelection, variant.value === "custom" ? "custom" : Number(variant.value));
+      $("lab-feedback").textContent = "";
+      render();
+      if (variant.value === "custom") prompt.focus();
+    };
+    prompt.oninput = () => {
+      labCustomDraft = prompt.value;
+      labResults.delete("custom");
+      $("lab-feedback").textContent = "";
+      if (variant.value !== "custom") {
+        labVariants.set(labSelection, "custom");
+        render(false);
+      } else {
+        renderResult("lab-baseline", null);
+        syncControls();
+      }
+    };
     $("lab-models").onclick = () => { if (!busy()) void showModels(); };
     const run = async build => {
       if (busy() || !labReady()) return;
       const experiment = labSelection;
       const selected = labVariants.get(experiment) ?? 0;
+      const custom = selected === "custom";
+      if (custom && (build || currentSteering || !labCustomDraft.trim())) return;
+      const payload = {experiment,variant:selected,...(custom ? {prompt:labCustomDraft} : {})};
       const feedback = $("lab-feedback");
       localBusy = true;
-      select.disabled = variant.disabled = true;
       syncControls();
       feedback.textContent = build ? "Capturing FFN activations and reconnecting the model…" : "Running the sample…";
       try {
-        const result = await api(build ? "/api/lab/build" : "/api/lab/run",{experiment,variant:selected});
+        const result = await api(build ? "/api/lab/build" : "/api/lab/run",payload);
+        const currentDraft = custom && payload.prompt === labCustomDraft;
         if (build) labFiles.set(experiment,result);
-        else {
-          const key = `${experiment}:${selected}`;
+        else if (!custom || currentDraft) {
+          const key = custom ? "custom" : `${experiment}:${selected}`;
           const entry = labResults.get(key) || {};
+          if (custom) entry.draft = payload.prompt;
           entry[result.steering ? "active" : "baseline"] = result;
           labResults.set(key,entry);
         }
         if (epoch === panelEpoch) {
           feedback.textContent = build ? "FFN direction saved." : "Sample recorded.";
           render();
+        } else if (currentDraft && $("lab-variant")?.value === "custom") {
+          renderResult("lab-baseline", result);
+          $("lab-feedback").textContent = "Sample recorded.";
         }
       } catch (error) {
         if (epoch === panelEpoch) feedback.textContent = error.message;
       } finally {
         localBusy = false;
         remoteBusy = false;
-        if (epoch === panelEpoch) select.disabled = variant.disabled = false;
         await refreshStatus();
         syncControls();
       }

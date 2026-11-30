@@ -1992,9 +1992,21 @@ class GuiRequestHandler(BaseHTTPRequestHandler):
             return
         variant = payload.get("variant", 0)
         samples = experiment.samples()
-        if not build and (type(variant) is not int or not 0 <= variant < len(samples)):
-            self._send_json({"error": "Choose a prompt variant for this experiment."}, status=400)
-            return
+        custom = variant == "custom"
+        if custom:
+            if build:
+                self._send_json({"error": "Choose a preset variant to build a direction."}, status=400)
+                return
+            prompt = payload.get("prompt")
+            if not isinstance(prompt, str) or not prompt.strip() or len(prompt) > 2000 or "\x00" in prompt:
+                self._send_json({"error": "Enter a test prompt of 1 to 2,000 characters."}, status=400)
+                return
+            prompt = prompt.strip()
+        elif not build:
+            if type(variant) is not int or not 0 <= variant < len(samples):
+                self._send_json({"error": "Choose a prompt variant for this experiment."}, status=400)
+                return
+            _, prompt = samples[variant]
         if not state.busy.acquire(blocking=False):
             self._send_json({"error": "Wait for the current response to finish."}, status=409)
             return
@@ -2003,6 +2015,9 @@ class GuiRequestHandler(BaseHTTPRequestHandler):
                 props = state.manager.lab_model_props()
             except ValueError as exc:
                 self._send_json({"error": str(exc)}, status=409)
+                return
+            if custom and ("directional_steering" not in props or props["directional_steering"] is not None):
+                self._send_json({"error": "Set steering to 0 in Models to run a custom prompt."}, status=409)
                 return
             if build:
                 with tempfile.TemporaryDirectory(prefix="orbit-lab-") as sandbox:
@@ -2016,7 +2031,6 @@ class GuiRequestHandler(BaseHTTPRequestHandler):
                                                         stream, output.stat().st_size)
                 self._send_json({"direction": built, "inspection": inspection})
             else:
-                _, prompt = samples[variant]
                 backend = LlamaServerBackend(base_url=state.manager.base_url, timeout=120, thinking=False)
                 backend.reasoning_effort = "none"
                 runtime = ChatRuntime(backend=backend)

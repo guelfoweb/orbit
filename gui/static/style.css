@@ -218,7 +218,9 @@ a { color: var(--green); text-underline-offset: 3px; }
 .lab-controls .primary:hover:not(:disabled) { background: var(--accent); color: var(--on-accent); }
 .lab-prompt, .lab-results section { border: 1px solid var(--line); border-radius: 10px; background: var(--surface); padding: 13px; }
 .lab-prompt, .lab-results pre { white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; margin: 0; }
+.lab-prompt { display: block; width: 100%; resize: vertical; color: var(--fg); }
 .lab-results { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 12px; }
+.lab-results.baseline-only { grid-template-columns: minmax(0,1fr); }
 .lab-results .dim { margin: 0 0 8px; }
 .lab-file:not([hidden]) { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 14px; }
 .lab-file code { overflow-wrap: anywhere; }
