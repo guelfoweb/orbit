@@ -38,6 +38,7 @@ from .directional_steering import (
     checked_scale,
     verify_model as verify_directional_model,
 )
+from .lab_activations import SAMPLE_INTERVAL, sampling_enabled
 from .finish_parameter_order import reorder_finish_parameters, exact_finish_arguments
 from .committed_identity import CommittedIdentity, AttributeBackedIdentity
 from .mtp_session_lifecycle import MtpSessionLifecycle
@@ -785,10 +786,12 @@ class NativeLlamaClient:
             raise RuntimeError("directional steering capture was cancelled")
         return self._directional_steering.captured()
 
-    def _decode_target(self, batch, token_count: int) -> int:
+    def _decode_target(self, batch, token_count: int, *, measure_activations: bool = False) -> int:
         steering = self._directional_steering
         assert steering is not None
         steering.begin()
+        if measure_activations:
+            steering.arm_sample()
         result = self.lib.lib.llama_decode(self._session.ctx_tgt, batch)
         if result == 0:
             try:
@@ -5063,6 +5066,7 @@ class NativeLlamaClient:
         generated = 0
         gen_start = lib.llama_time_us()
         decoder = codecs.getincrementaldecoder("utf-8")(utf8_errors)
+        sample_activations = on_progress is not None and sampling_enabled.get()
         while generated < max_tokens and not self.cancel_event.is_set():
             if should_cancel and should_cancel():
                 self.cancel()
@@ -5107,8 +5111,11 @@ class NativeLlamaClient:
                 on_token(text)
             one_token = (llama_token * 1)(token)
             batch = lib.llama_batch_get_one(one_token, 1)
-            if getattr(self, "_directional_steering", None) is not None:
-                decode_rc = self._decode_target(batch, 1)
+            steering = getattr(self, "_directional_steering", None)
+            measure = bool(sample_activations and steering is not None and generated % SAMPLE_INTERVAL == 0)
+            if steering is not None:
+                decode_rc = (self._decode_target(batch, 1, measure_activations=True) if measure
+                             else self._decode_target(batch, 1))
             else:
                 decode_rc = lib.llama_decode(self._session.ctx_tgt, batch)
             if kv_diag_enabled():
@@ -5133,14 +5140,10 @@ class NativeLlamaClient:
                 self.last_committed_generated_tokens.append(int(token))
             generated += 1
             if on_progress:
-                on_progress(
-                    _measured_progress(
-                        "generation",
-                        generated,
-                        max_tokens,
-                        elapsed_us=lib.llama_time_us() - gen_start,
-                    )
-                )
+                progress = _measured_progress("generation", generated, max_tokens, elapsed_us=lib.llama_time_us() - gen_start)
+                if measure and decode_rc == 0:
+                    progress = replace(progress, lab_activations=steering.sample())
+                on_progress(progress)
             if decode_rc != 0:
                 if decode_rc == 2 and self.cancel_event.is_set():
                     break

@@ -271,11 +271,19 @@ class LabTests(unittest.TestCase):
 
                 def run(_, current_props, prompt, *, on_progress):
                     scale = active.direction_scale or 0
-                    on_progress(StreamProgress("generation", 20, 480, 4))
+                    self.assertEqual(bool(active.lab_activation_digest), bool(scale))
+                    frame = [[3.5, 0.0, 1.0, 0.9]]
+                    on_progress(StreamProgress("generation", 20, 480, 4, lab_activations=frame))
                     sample = state.lab_trace.snapshot()
                     self.assertEqual(sample["progress"]["current"], 20)
                     self.assertEqual(sample["scale"], scale)
                     self.assertTrue(sample["has_bank"])
+                    if scale:
+                        self.assertEqual(sample["activations"]["scale"], scale)
+                        self.assertEqual(sample["activations"]["stages"], frame)
+                        self.assertIsNone(state.lab_trace.snapshot(known_sample=sample["activations"]["id"])["activations"])
+                    elif not seen:
+                        self.assertIsNone(sample["activations"])
                     seen.append(scale)
                     if len(seen) <= 3:
                         self.assertEqual(prompt, LAB_EXPERIMENTS["toy-dialogue"].prompt)

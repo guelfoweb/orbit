@@ -1,6 +1,8 @@
 from contextlib import redirect_stderr
+from dataclasses import replace
 from io import StringIO
 import math
+import os
 from pathlib import Path
 import struct
 from tempfile import TemporaryDirectory
@@ -9,8 +11,13 @@ import unittest
 from unittest.mock import Mock, patch
 
 from orbit.native_llama.client import NativeClientConfig, NativeLlamaClient
+from orbit.native_llama.lab_activations import DIGEST_ENV, TOY_DIALOGUE, request_digest, sampling_enabled, sampling_scope, validated_sample
+from orbit.native_server.app import _sample_lab_request
+from orbit.native_server.protocol import parse_chat_request
+from orbit.runtime.messages import with_chat_system_prompt
 from orbit.native_llama.directional_steering import (
     MODEL_ID,
+    NativeDirectionalSteering,
     SteeringDirection,
     _read_prompts,
     build_bank,
@@ -111,7 +118,10 @@ class DirectionalSteeringTests(unittest.TestCase):
         client._directional_steering = directions
         self.assertEqual(client._decode_target("batch", 10), 0)
         directions.begin.assert_called_once()
+        directions.arm_sample.assert_not_called()
         directions.check.assert_called_once_with(10)
+        self.assertEqual(client._decode_target("batch", 1, measure_activations=True), 0)
+        directions.arm_sample.assert_called_once_with()
         directions.check.side_effect = RuntimeError("shape mismatch")
         with patch.object(client, "_invalidate_aligned_prefix") as invalidate, patch.object(
             client, "_clear_target_memory"
@@ -120,3 +130,45 @@ class DirectionalSteeringTests(unittest.TestCase):
         invalidate.assert_called_once_with("directional_steering_failed")
         clear.assert_called_once()
         self.assertFalse(client._session.continuation_ready)
+
+    def test_lab_sampling_is_scoped_to_the_exact_guided_request(self):
+        messages = with_chat_system_prompt([{"role": "user", "content": TOY_DIALOGUE[0][1]}])
+        request = parse_chat_request({"messages": messages, "stream": True, "thinking": False,
+                                      "reasoning_effort": "none", "temperature": 0, "max_tokens": 480})
+        with patch.dict(os.environ, {DIGEST_ENV: request_digest(messages)}):
+            self.assertTrue(_sample_lab_request(request))
+            self.assertFalse(_sample_lab_request(replace(request, stream=False)))
+            self.assertFalse(_sample_lab_request(replace(request, tools=[{"name": "read"}])))
+            self.assertFalse(_sample_lab_request(replace(request, messages=with_chat_system_prompt(
+                [{"role": "user", "content": TOY_DIALOGUE[1][1]}]))))
+        for changed in ([messages[0], {"role": "user", "content": "Count the windows."}],
+                        [{"role": "system", "content": "Write a poem."}, messages[1]]):
+            with patch.dict(os.environ, {DIGEST_ENV: request_digest(changed)}):
+                self.assertFalse(_sample_lab_request(replace(request, messages=changed)))
+        with self.assertRaises(RuntimeError), sampling_scope(True):
+            self.assertTrue(sampling_enabled.get())
+            raise RuntimeError("sampling request ended")
+        self.assertFalse(sampling_enabled.get())
+
+    def test_sample_rejects_nonfinite_invalid_and_duplicate_hidden_values(self):
+        row = [1.25, 0.0, 3.5, 3.2]
+        for index in range(8):
+            row.extend((index, -1.0, 2.0))
+        sample = [row.copy() for _ in range(48)]
+        self.assertIs(validated_sample(sample), sample)
+        self.assertIsNone(validated_sample(sample[:-1]))
+        for slot, value in ((1, math.nan), (0, 10**400), (2, -1), (4, 2304), (7, 0), (4, 0.5)):
+            invalid = [row.copy(), *sample[1:]]
+            invalid[0][slot] = value
+            self.assertIsNone(validated_sample(invalid))
+
+    def test_partial_optional_sample_abi_is_disabled(self):
+        normal = ("create", "callback", "free", "begin", "check", "width", "capture")
+        for supplied in ((), ("read_sample",), ("arm_sample",)):
+            bridge = SimpleNamespace(**{f"orbit_direction_{name}": Mock() for name in (*normal, *supplied)})
+            with self.subTest(supplied=supplied):
+                steering = NativeDirectionalSteering(bridge, None, None, "ffn_out", 0)
+                self.assertFalse(steering.arm_sample())
+                self.assertIsNone(steering.sample())
+                for name in supplied:
+                    getattr(bridge, f"orbit_direction_{name}").assert_not_called()

@@ -11,6 +11,7 @@ class OrbitLabMonitor {
     this.api = api;
     this.trace = null;
     this.liveBank = null;
+    this.sample = null;
     this.selectedBank = null;
     this.visibleBank = null;
     this.stage = null;
@@ -26,7 +27,21 @@ class OrbitLabMonitor {
         <div class="lab-card-heading"><h3>Direction map</h3><span data-lab="shape" class="dim"></span></div>
         <p data-lab="empty" class="dim">The layer map appears when direction extraction finishes.</p>
         <div data-lab="map" hidden>
+          <div class="lab-measurement-key" data-lab="measurement-key" hidden>
+            <p data-lab="measurement-status" class="dim"></p>
+            <p class="dim"><span class="lab-before-key">Before</span><span class="lab-after-key">After</span> Signal along the direction. Each bar starts at zero.</p>
+            <p data-lab="measurement-range" class="dim"></p>
+          </div>
           <div class="lab-stages" data-lab="stages" aria-label="Stages in execution order"></div>
+          <section class="lab-activation-details" data-lab="activation-details" hidden aria-label="Measured activations">
+            <h4>Measured activations <span data-lab="measured-stage"></span></h4>
+            <div class="lab-hidden-chart">
+              <table>
+                <thead><tr><th scope="col">Measurement</th><th scope="col">Before steering</th><th scope="col">After steering</th></tr></thead>
+                <tbody data-lab="measured-values"></tbody>
+              </table>
+            </div>
+          </section>
           <div class="lab-map-details">
             <div class="lab-projection">
               <h4 data-lab="stage-title"></h4>
@@ -59,17 +74,20 @@ class OrbitLabMonitor {
     if (this.polling) return;
     this.polling = true;
     try {
-      const {trace} = await this.api(`/api/lab/progress?bank=${encodeURIComponent(this.bankId || "")}`);
+      const query = new URLSearchParams({bank: this.bankId || "", sample: this.sample?.id || ""});
+      const {trace} = await this.api(`/api/lab/progress?${query}`);
       if (!this.root.isConnected) return;
       if (trace?.id !== this.trace?.id) {
         this.liveBank = null;
         this.bankId = null;
+        this.sample = null;
       }
       this.trace = trace;
       if (trace?.inspection) {
         this.liveBank = trace.inspection;
         this.bankId = trace.id;
       }
+      if (trace?.activations) this.sample = trace.activations;
       this.renderTimeline();
       this.renderBank();
     } catch {
@@ -149,14 +167,20 @@ class OrbitLabMonitor {
         number.textContent = String(item.index);
         const layer = document.createElement("small");
         layer.textContent = item.layer === undefined ? "Stage" : `Layer ${item.layer}`;
-        button.append(number, layer);
+        const measurements = document.createElement("span");
+        measurements.className = "lab-stage-activations";
+        measurements.setAttribute("aria-hidden", "true");
+        measurements.hidden = true;
+        button.append(number, layer, measurements);
         button.setAttribute("aria-label", this.stageLabel(stage));
         button.title = this.stageLabel(stage);
-        button.onclick = () => { this.stage = item.index; this.renderStage(); };
+        button.onclick = () => { this.stage = item.index; this.renderStage(); this.renderMeasurements(); };
+        stage.measurements = measurements;
         return button;
       }));
     }
     this.renderStage();
+    this.renderMeasurements();
   }
 
   stageLabel(stage) {
@@ -212,6 +236,57 @@ class OrbitLabMonitor {
       changed.append(value, track);
       row.append(index, original, changed);
       return row;
+    }));
+  }
+
+  renderMeasurements() {
+    const sample = this.visibleBank?.sha256 === this.liveBank?.sha256 ? this.sample : null;
+    this.nodes["measurement-key"].hidden = !sample;
+    this.nodes["activation-details"].hidden = !sample;
+    if (this.drawnSample !== sample || this.drawnBank !== this.visibleBank) {
+      this.drawnSample = sample;
+      this.drawnBank = this.visibleBank;
+      const peak = sample ? Math.max(...sample.stages.map(([before, after]) => Math.max(Math.abs(before), Math.abs(after)))) || 1 : 1;
+      this.nodes["measurement-range"].textContent = sample ? `Chart range for this sample: ±${peak.toPrecision(4)}` : "";
+      for (const [index, stage] of this.stages) {
+        stage.measurements.hidden = !sample;
+        stage.measurements.replaceChildren();
+        if (!sample) continue;
+        for (const [kind, value] of [["before", sample.stages[index][0]], ["after", sample.stages[index][1]]]) {
+          const track = document.createElement("span");
+          track.className = "lab-stage-track";
+          const bar = document.createElement("span");
+          bar.dataset.series = kind;
+          bar.dataset.sign = value < 0 ? "negative" : "positive";
+          bar.style.width = `${Math.abs(value) / peak * 50}%`;
+          track.append(bar);
+          stage.measurements.append(track);
+        }
+      }
+    }
+    if (!sample) return;
+    const live = this.trace?.activity === "running" && this.trace.step === sample.step;
+    const status = `${live ? "Live sample" : "Last sample"} · token ${sample.token} · scale ${sample.scale}`;
+    if (this.nodes["measurement-status"].textContent !== status) this.nodes["measurement-status"].textContent = status;
+    const row = sample.stages[this.stage];
+    if (this.measuredStage === row) return;
+    this.measuredStage = row;
+    this.nodes["measured-stage"].textContent = `· ${this.stageLabel(this.stages.get(this.stage))}`;
+    const values = [["Directional projection", row[0], row[1]], ["Activation RMS", row[2], row[3]]];
+    for (let offset = 4; offset < row.length; offset += 3) {
+      values.push([`Hidden ${row[offset]}`, row[offset + 1], row[offset + 2]]);
+    }
+    this.nodes["measured-values"].replaceChildren(...values.map(([label, before, after]) => {
+      const line = document.createElement("tr");
+      const name = document.createElement("th");
+      name.scope = "row";
+      name.textContent = label;
+      const left = document.createElement("td");
+      left.textContent = before.toPrecision(6);
+      const right = document.createElement("td");
+      right.textContent = after.toPrecision(6);
+      line.append(name, left, right);
+      return line;
     }));
   }
 }

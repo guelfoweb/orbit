@@ -75,13 +75,11 @@ class AdoptedServerError(RuntimeError):
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 if __package__:
-    from .model_lab import LAB_EXPERIMENTS, LabDirectionDraft, LabExperiment, LabTrace, direction_inspection, goal_review_prompt, goal_verdicts
     from .model_launch import ModelLaunch, available_threads, cgroup_memory_budget, cpu_model_memory_error, release_model_pages, steering_supported
     from .runtime_bundle import ACTIVE_ROOT, verify as _verify_runtime, runtime_environment
     from .source_links import current_source_links, clean_source_links, clean_search_results, search_result_links
     from .workspace_upload import AttachmentTooLarge, import_direction_stream, import_document, import_document_stream
 else:
-    from model_lab import LAB_EXPERIMENTS, LabDirectionDraft, LabExperiment, LabTrace, direction_inspection, goal_review_prompt, goal_verdicts
     from model_launch import ModelLaunch, available_threads, cgroup_memory_budget, cpu_model_memory_error, release_model_pages, steering_supported
     from runtime_bundle import ACTIVE_ROOT, verify as _verify_runtime, runtime_environment
     from source_links import current_source_links, clean_source_links, clean_search_results, search_result_links
@@ -97,7 +95,14 @@ _SRC = (Path(_RUNTIME_ROOT).expanduser().resolve() / "src" if _RUNTIME_ROOT else
 if str(_SRC) not in sys.path:
     sys.path.insert(0, str(_SRC))
 
+if __package__:
+    from .model_lab import LAB_EXPERIMENTS, LabDirectionDraft, LabExperiment, LabTrace, direction_inspection, goal_review_prompt, goal_verdicts
+else:
+    from model_lab import LAB_EXPERIMENTS, LabDirectionDraft, LabExperiment, LabTrace, direction_inspection, goal_review_prompt, goal_verdicts
+
 from orbit.reasoning import parse_reasoning_effort  # noqa: E402
+from orbit.native_llama.lab_activations import DIGEST_ENV, request_digest  # noqa: E402
+from orbit.runtime.messages import with_chat_system_prompt  # noqa: E402
 from orbit.backend.base import RecoverableBackendError, StreamConsumerAbort  # noqa: E402
 from orbit.backend.llama_server import LlamaServerBackend  # noqa: E402
 from orbit.runtime import ChatRuntime  # noqa: E402
@@ -480,6 +485,9 @@ class ServerManager:
         snapshot = None
         try:
             launch = self._expected_launch
+            env.pop(DIGEST_ENV, None)
+            if launch is not None and launch.lab_activation_digest:
+                env[DIGEST_ENV] = launch.lab_activation_digest
             if launch is not None and launch.direction_bytes is not None:
                 # Keep the validated bytes independent of subsequent edits to
                 # the user's file, including when restoring the previous launch.
@@ -1794,8 +1802,9 @@ class GuiRequestHandler(BaseHTTPRequestHandler):
             if self._api_guard():
                 trace = self.server.state.lab_trace
                 query = urllib.parse.urlsplit(self.path).query
-                known = urllib.parse.parse_qs(query).get("bank", [None])[0]
-                self._send_json({"trace": trace.snapshot(known) if trace is not None else None})
+                known = urllib.parse.parse_qs(query)
+                self._send_json({"trace": trace.snapshot(known.get("bank", [None])[0], known.get("sample", [None])[0])
+                                 if trace is not None else None})
         else:
             self._send_json({"error": "not found"}, status=404)
 
@@ -2142,7 +2151,8 @@ class GuiRequestHandler(BaseHTTPRequestHandler):
         manager = state.manager
         base, original = manager.lab_selection()
         neutral = replace(original or ModelLaunch(), direction_file=None, direction_scale=None,
-                          direction_sha256=None, direction_component=None, direction_bytes=None)
+                          direction_sha256=None, direction_component=None, direction_bytes=None,
+                          lab_activation_digest=None)
 
         def select(launch: ModelLaunch | None) -> dict:
             expected = launch or ModelLaunch()
@@ -2161,7 +2171,12 @@ class GuiRequestHandler(BaseHTTPRequestHandler):
             trace.update(step, activity="running", scale=scale)
 
             def progress(event):
-                trace.update(step, activity="running", scale=scale, progress=_progress_payload(event))
+                activations = None
+                if scale and event.phase == "generation" and event.lab_activations is not None:
+                    activations = {"id": f"{trace.id}:{step}:{event.current}", "step": step,
+                                   "token": event.current, "scale": scale, "stages": event.lab_activations}
+                trace.update(step, activity="running", scale=scale, progress=_progress_payload(event),
+                             activations=activations)
 
             return self._run_lab_prompt(manager, props, message, on_progress=progress)
 
@@ -2176,8 +2191,10 @@ class GuiRequestHandler(BaseHTTPRequestHandler):
             manager.capture_lab_direction(target, contrast, output, state.models_dir, on_pair=capture_progress)
             inspection = direction_inspection(output, model)
             trace.bank = inspection
-            candidates = [ModelLaunch.parse({**neutral.payload(), "direction_file": str(output), "direction_scale": scale},
-                                            workdir=state.workdir, model_id=IQ1S_TRIAL_ID, accelerator="cpu")
+            digest = request_digest(with_chat_system_prompt([{"role": "user", "content": prompt}]))
+            candidates = [replace(ModelLaunch.parse(
+                {**neutral.payload(), "direction_file": str(output), "direction_scale": scale},
+                workdir=state.workdir, model_id=IQ1S_TRIAL_ID, accelerator="cpu"), lab_activation_digest=digest)
                           for scale in experiment.trial_scales()]
             trials = []
             try:
