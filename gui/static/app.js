@@ -562,7 +562,7 @@ async function showLab() {
       const saved = labResults.get(resultKey(labSelection, selected)) || {};
       const result = custom && saved.draft !== labCustomDraft ? {} : saved;
       const comparison = matchingComparison();
-      const bank = comparison?.saved || (custom ? null : labFiles.get(labSelection));
+      const bank = custom ? comparison?.saved : labFiles.get(labSelection);
       const direction = bank?.direction;
       if (updatePrompt) prompt.value = custom ? labCustomDraft : experiment.samples[selected].prompt;
       const expected = custom ? labCustomExpected : labGoal;
