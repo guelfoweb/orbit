@@ -523,6 +523,18 @@ def citable_evidence_ids(
         raw = store.reattest_exact(record.evidence_id)
         if raw is None or len(raw) > CITED_EVIDENCE_MAX_CHARS:
             continue
+        if record.tool_name == "fetch_url" and raw.startswith("url_fetch: true\nstatus: "):
+            if raw.split("\n", 2)[1] != "status: ok":
+                continue
+        if record.kind == "web_search" and record.status in {"none", "error"}:
+            try:
+                command = shlex.split(str(record.metadata.get("command") or ""))
+            except ValueError:
+                command = []
+            if record.tool_name == "web_search" or (
+                record.tool_name == "exec_shell_full_command" and command[:1] == ["orbit-web-search"]
+            ):
+                continue
         eligible.append(record.evidence_id)
     return tuple(sorted(eligible))
 

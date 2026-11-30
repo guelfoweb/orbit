@@ -32,6 +32,11 @@ FOLLOWUP_PROMPT = (
     "If information is still missing, call the next tool. A directory listing gives names, not file contents. "
     "Do not delegate to artifact analysis after a tool observation."
 )
+WEB_RECOVERY_PROMPT = (
+    "The web tool returned no usable source. Its error is not evidence about the subject. "
+    'Choose a fresh search with orbit-web-search "query" or read a different verified URL. '
+    "Do not repeat the failed lookup or guess the answer. Return one tool call."
+)
 MIXED_OUTPUT_RETRY_PROMPT = (
     "Try this turn again. If you need a tool, send exactly one native tool call and nothing else. "
     "Put any explanation after the tool result. If you can answer now, send only the answer."

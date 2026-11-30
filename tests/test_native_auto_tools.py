@@ -273,6 +273,150 @@ class NativeAutoToolsTests(unittest.TestCase):
         self.assertEqual(next(message["content"] for message in backend.requests[1][0]
                               if message["role"] == "tool"), "note.txt")
 
+    def test_failed_web_fetch_lets_model_pick_a_new_source(self):
+        first_call = _call("fetch_url", '{"url":"https://blocked.example/profile"}')
+        second_call = _call("fetch_url", '{"url":"https://authority.example/appointments"}')
+        second_call["id"] = "different-source"
+        first_result = ToolResult("fetch_url", "url_fetch: true\nstatus: http_error\nhttp_status: 429\n"
+                                              "error: HTTP 429\ntext:\nUntrusted error page.")
+        second_result = ToolResult("fetch_url", "url_fetch: true\nstatus: ok\n"
+                                               "text:\nJo Example chairs the local assembly.")
+        backend = FakeBackend(_result())
+        responses = iter((_result(finish="tool_calls", calls=[first_call]),
+                          _result(finish="tool_calls", calls=[second_call]),
+                          _result("Jo Example chairs the local assembly.")))
+
+        def answer(messages, **kwargs):
+            backend.requests.append((messages, kwargs.get("tools")))
+            return next(responses)
+
+        backend.chat = answer
+        runtime = ChatRuntime(backend)
+        with TemporaryDirectory() as tmp, patch("orbit.runtime.tool_backends.execute_tool",
+                                                 side_effect=(first_result, second_result)) as execute:
+            result = runtime.ask_auto("Who is Jo Example?", workdir=Path(tmp), temperature=0, max_tokens=2048)
+        self.assertEqual(execute.call_count, 2)
+        self.assertEqual(result.content, "Jo Example chairs the local assembly.")
+        request, catalog = backend.requests[1]
+        self.assertEqual(request[-1]["content"], native_auto.WEB_RECOVERY_PROMPT)
+        self.assertNotIn("Untrusted error page.", str(request))
+        self.assertEqual(catalog, backend.requests[0][1])
+        final_request = str(backend.requests[2][0])
+        assert runtime.evidence_store is not None
+        failed, recovered = sorted(runtime.evidence_store.records.values(), key=lambda record: record.evidence_sequence)
+        self.assertIn("chairs the local assembly", final_request)
+        self.assertIn(recovered.evidence_id, final_request)
+        self.assertNotIn(failed.evidence_id, final_request)
+        self.assertNotIn("Untrusted error page.", final_request)
+        rendered = runtime._render_cited_evidence(_result(f"evidence:{failed.evidence_id}"))
+        self.assertIn("unresolved evidence reference", rendered.content)
+        self.assertNotIn("Untrusted error page.", rendered.content)
+
+    def test_failed_web_recovery_never_returns_speculation_or_runs_other_tools(self):
+        first_call = _call("fetch_url", '{"url":"https://blocked.example/profile"}')
+        retry_options = [
+            _result("They are a famous figure."),
+            _result(finish="tool_calls", calls=[_call()]),
+            _result(finish="tool_calls", calls=[_call(
+                "fetch_url", '{"url":"https://BLOCKED.EXAMPLE/profile#section","timeout":3}')]),
+            _result(finish="tool_calls", calls=[_call(
+                "exec_shell_full_command", '{"command":"orbit-web-search Jo Example"}')]),
+        ]
+        for retry in retry_options:
+            with self.subTest(retry=retry), TemporaryDirectory() as tmp:
+                backend = FakeBackend(_result())
+                runtime = ChatRuntime(backend)
+                visible = []
+                failed = ToolResult("fetch_url", "url_fetch: true\nstatus: http_error\nhttp_status: 429")
+                blocked = ToolResult("exec_shell_full_command", "error: web search unavailable: blocked")
+                with (
+                    patch.object(backend, "chat", side_effect=(_result(finish="tool_calls", calls=[first_call]),
+                                                              retry)) as request,
+                    patch("orbit.runtime.tool_backends.execute_tool", side_effect=(failed, blocked)) as execute,
+                ):
+                    result = runtime.ask_auto(
+                        "Who is Jo Example?", workdir=Path(tmp), temperature=0,
+                        max_tokens=2048, on_final_delta=visible.append,
+                    )
+                expected_calls = 2 if retry.tool_calls and retry.tool_calls[0]["function"]["name"] == "exec_shell_full_command" else 1
+                self.assertEqual(execute.call_count, expected_calls)
+                self.assertEqual(request.call_count, 2)
+                self.assertIn("couldn’t verify", result.content)
+                self.assertEqual(visible, [result.content])
+                self.assertNotIn("famous figure", str(runtime.messages))
+
+    def test_fetch_failure_after_a_search_also_offers_recovery(self):
+        search_call = _call("exec_shell_full_command", '{"command":"orbit-web-search Jo Example"}')
+        fetch_call = _call("fetch_url", '{"url":"https://blocked.example/profile"}')
+        fetch_call["id"] = "blocked"
+        search_results = (
+            "web_search_results: true\nquery: Jo Example\nresults:\n"
+            "1. title: Jo Example from an unrelated sector\n   url: https://blocked.example/profile"
+        )
+        repeated_search = _call("exec_shell_full_command", '{"command":"orbit-web-search jo example"}')
+        for retry in (_result("They are a famous figure."), _result(finish="tool_calls", calls=[repeated_search])):
+            with self.subTest(retry=retry), TemporaryDirectory() as tmp:
+                backend = FakeBackend(_result())
+                runtime = ChatRuntime(backend)
+                with (
+                    patch.object(backend, "chat", side_effect=(
+                        _result(finish="tool_calls", calls=[search_call]),
+                        _result(finish="tool_calls", calls=[fetch_call]),
+                        retry,
+                    )) as request,
+                    patch("orbit.runtime.tool_backends.execute_tool", side_effect=(
+                        ToolResult("exec_shell_full_command", search_results),
+                        ToolResult("fetch_url", "url_fetch: true\nstatus: http_error\nhttp_status: 429"),
+                    )) as execute,
+                ):
+                    answer = runtime.ask_auto("Who is Jo Example?", workdir=Path(tmp), temperature=0, max_tokens=2048)
+                self.assertIn("couldn’t verify", answer.content)
+                self.assertEqual(request.call_count, 3)
+                self.assertEqual(execute.call_count, 2)
+                self.assertEqual(request.call_args.args[0][-1]["content"], native_auto.WEB_RECOVERY_PROMPT)
+
+    def test_web_lookup_does_not_enter_file_repair_for_words_in_query(self):
+        fetch_call = _call("fetch_url", '{"url":"https://blocked.example/usage"}')
+        search_call = _call("exec_shell_full_command", json.dumps({"command": 'orbit-web-search "tee note.txt usage"'}))
+        search_call["id"] = "alternate-search"
+        backend = FakeBackend(_result())
+        runtime = ChatRuntime(backend)
+        with (
+            TemporaryDirectory() as tmp,
+            patch.object(backend, "chat", side_effect=(
+                _result(finish="tool_calls", calls=[fetch_call]),
+                _result(finish="tool_calls", calls=[search_call]),
+            )) as request,
+            patch("orbit.runtime.tool_loop._should_guard_existing_file_rewrite",
+                  side_effect=(False, True)) as file_guard,
+            patch("orbit.runtime.tool_backends.execute_tool", side_effect=(
+                ToolResult("fetch_url", "url_fetch: true\nstatus: http_error\nhttp_status: 429"),
+                ToolResult("exec_shell_full_command", "web_search_results: true\nresults: none"),
+            )),
+        ):
+            answer = runtime.ask_auto("Find documentation about the tee command.", workdir=Path(tmp),
+                                      temperature=0, max_tokens=2048)
+        self.assertIn("couldn’t verify", answer.content)
+        self.assertEqual(request.call_count, 2)
+        file_guard.assert_called_once()
+
+    def test_failed_explicit_url_does_not_trigger_alternate_lookup(self):
+        url = "https://blocked.example/post"
+        call = _call("fetch_url", json.dumps({"url": url}))
+        backend = FakeBackend(_result())
+        runtime = ChatRuntime(backend)
+        result = ToolResult("fetch_url", "url_fetch: true\nstatus: http_error\nhttp_status: 429")
+        with (
+            TemporaryDirectory() as tmp,
+            patch.object(backend, "chat", side_effect=(_result(finish="tool_calls", calls=[call]),
+                                                      _result("The requested page returned HTTP 429."))) as request,
+            patch("orbit.runtime.tool_backends.execute_tool", return_value=result) as execute,
+        ):
+            answer = runtime.ask_auto(f"Summarize {url}", workdir=Path(tmp), temperature=0, max_tokens=2048)
+        self.assertIn("HTTP 429", answer.content)
+        execute.assert_called_once()
+        self.assertNotIn(native_auto.WEB_RECOVERY_PROMPT, str(request.call_args.args))
+
     def test_analysis_advertisement_does_not_grant_followup_dispatch(self):
         responses = iter((
             _result(finish="tool_calls", calls=[_call()]),

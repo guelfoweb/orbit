@@ -962,18 +962,9 @@ class ChatRuntime:
 
     def _render_cited_evidence(self, result: ChatResult) -> ChatResult:
         """Render `evidence:<id>` citations in a visible final as exact bytes."""
-        if self.evidence_store is None or not isinstance(result.content, str):
+        if self.evidence_store is None or not isinstance(result.content, str) or "evidence:" not in result.content:
             return result
-        turn_id = self.current_user_turn_id
-        allowed = (
-            frozenset(
-                record.evidence_id
-                for record in self.evidence_store.records.values()
-                if record.user_turn_id == turn_id
-            )
-            if turn_id
-            else frozenset()
-        )
+        allowed = frozenset(citable_evidence_ids(self.evidence_store, user_turn_id=self.current_user_turn_id))
         rendered = render_cited_evidence(
             result.content,
             self.evidence_store,
@@ -993,14 +984,18 @@ class ChatRuntime:
         return native_auto.catalog(allowed_tool_names) if callable(supported) and supported() else []
 
     def _request_native_auto(self, tools, *, temperature, max_tokens, on_progress, on_model_step, on_phase_start,
-                             after_tool=False):
+                             after_tool=False, web_recovery=False):
         messages = with_chat_system_prompt(self.messages)
         messages[0]["content"] = native_auto.SYSTEM_PROMPT
         if any(tool["function"]["name"] == "exec_shell_full_command" for tool in tools):
             messages.insert(1, {"role": "system", "content": native_auto.FILE_ACCESS_PROMPT})
-        native_auto.restore_latest_observation(messages, self.evidence_store)
+        if web_recovery and messages[-1].get("role") == "tool":
+            messages[-1]["content"] = "The web lookup returned no usable evidence."
+        else:
+            native_auto.restore_latest_observation(messages, self.evidence_store)
         if after_tool:
-            messages.append({"role": "system", "content": native_auto.FOLLOWUP_PROMPT})
+            instruction = native_auto.WEB_RECOVERY_PROMPT if web_recovery else native_auto.FOLLOWUP_PROMPT
+            messages.append({"role": "system", "content": instruction})
         elif any(message.get("role") == "assistant" and message.get("content")
                  for message in messages[:-1]):
             messages.append({"role": "system", "content": native_auto.CONVERSATION_PROMPT})
