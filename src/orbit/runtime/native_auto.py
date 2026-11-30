@@ -4,7 +4,7 @@ from orbit.backend.base import ChatResult, RecoverableBackendError, ToolCallPars
 from orbit.runtime.evidence import EvidenceStore
 from orbit.runtime.thinking_mode import contains_control_channel_markup
 from orbit.runtime.tool_arguments import parse_tool_arguments
-from orbit.runtime.tools import tool_definitions
+from orbit.runtime.tools import default_tool_names, tool_definitions
 
 
 SYSTEM_PROMPT = (
@@ -89,7 +89,38 @@ def restore_latest_observation(messages: list[dict], store: EvidenceStore | None
         return
 
 
+def _compact_parameters(function: dict) -> None:
+    """Project optional arguments into the description for the AUTO prompt."""
+    parameters = function["parameters"]
+    required = parameters["required"]
+    properties = parameters["properties"]
+    flags = []
+    options = []
+    for name, field in properties.items():
+        if name in required:
+            continue
+        kind = field["type"]
+        if kind == "boolean":
+            flags.append(name)
+        elif "minimum" in field and "maximum" in field:
+            options.append(f"{name} {field['minimum']}–{field['maximum']}")
+        else:
+            options.append(f"{name} ({kind})")
+    if options:
+        function["description"] += " Optional: " + ", ".join(options) + "."
+    if flags:
+        function["description"] += " Optional flags: " + ", ".join(flags) + "."
+    # AUTO can return optional properties. Dispatch validates the result with
+    # the canonical schema, including types, bounds and execution permissions.
+    function["parameters"] = {"type": "object"}
+    if required:
+        function["parameters"].update(
+            properties={name: properties[name] for name in required}, required=required,
+        )
+
+
 def catalog(allowed_names: tuple[str, ...] | None) -> list[dict]:
+    compact = allowed_names is None or set(allowed_names) == set(default_tool_names())
     tools = []
     for tool in tool_definitions(allowed_names):
         function = tool["function"]
@@ -98,13 +129,13 @@ def catalog(allowed_names: tuple[str, ...] | None) -> list[dict]:
             continue
         function["description"] = _DESCRIPTIONS[name]
         parameters = function["parameters"]
-        # Every argument is visible to the model. The executor checks the full
-        # schema and all bounds again before the tool can run.
         parameters["properties"] = {
             key: {name: value for name, value in field.items()
                   if name in {"type", "minimum", "maximum"}}
             for key, field in parameters["properties"].items()
         }
+        if compact:
+            _compact_parameters(function)
         tools.append(tool)
     if any(tool["function"]["name"] == "exec_shell_full_command" for tool in tools):
         tools.append({"type": "function", "function": {

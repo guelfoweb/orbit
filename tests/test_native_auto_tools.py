@@ -97,16 +97,28 @@ class NativeAutoToolsTests(unittest.TestCase):
         self.assertEqual(messages[0]["content"], native_auto.SYSTEM_PROMPT)
         self.assertEqual(messages[1]["content"], native_auto.FILE_ACCESS_PROMPT)
         self.assertNotIn(messages[1], runtime.messages)
-        tools = {tool["function"]["name"]: tool["function"]["parameters"]
-                 for tool in backend.requests[0][1]}
+        tools = {tool["function"]["name"]: tool["function"] for tool in backend.requests[0][1]}
+        self.assertEqual(set(tools), {tool["function"]["name"] for tool in tool_definitions()} | {native_auto.ANALYSIS_TOOL})
         for original in tool_definitions():
             function = original["function"]
-            self.assertEqual(tools[function["name"]]["properties"].keys(),
-                             function["parameters"]["properties"].keys())
-            for name, field in function["parameters"]["properties"].items():
-                advertised = tools[function["name"]]["properties"][name]
-                for bound in ("minimum", "maximum"):
-                    self.assertEqual(advertised.get(bound), field.get(bound))
+            full_parameters = function["parameters"]
+            advertised = tools[function["name"]]
+            required = full_parameters["required"]
+            self.assertEqual(advertised["parameters"].get("required", []), required)
+            self.assertEqual(set(advertised["parameters"].get("properties", {})), set(required))
+            for name, field in full_parameters["properties"].items():
+                if name in required:
+                    self.assertEqual(advertised["parameters"]["properties"][name]["type"], field["type"])
+                else:
+                    self.assertIn(name, advertised["description"])
+                    if "minimum" in field and "maximum" in field:
+                        self.assertIn(f"{name} {field['minimum']}–{field['maximum']}", advertised["description"])
+
+    def test_native_auto_keeps_custom_parameter_schema(self):
+        tool, = native_auto.catalog(("list_directory",))
+        parameters = tool["function"]["parameters"]
+        self.assertEqual(parameters["properties"]["max_entries"]["maximum"], 1000)
+        self.assertFalse(parameters["additionalProperties"])
 
     def test_native_auto_omits_file_access_guidance_when_shell_is_unavailable(self):
         backend = FakeBackend(_result("A concise answer."))
