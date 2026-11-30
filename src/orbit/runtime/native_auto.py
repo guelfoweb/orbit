@@ -32,6 +32,10 @@ FOLLOWUP_PROMPT = (
     "If information is still missing, call the next tool. A directory listing gives names, not file contents. "
     "Do not delegate to artifact analysis after a tool observation."
 )
+MIXED_OUTPUT_RETRY_PROMPT = (
+    "Try this turn again. If you need a tool, send exactly one native tool call and nothing else. "
+    "Put any explanation after the tool result. If you can answer now, send only the answer."
+)
 PROTOCOL = "inkling-auto-tools-v1"
 MIXED_OUTPUT_ERROR = "Native AUTO cannot mix visible text with a tool call."
 ANALYSIS_TOOL = "orbit_analyze_artifact"

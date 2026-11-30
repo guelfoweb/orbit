@@ -868,36 +868,42 @@ class OrbitNativeHandler(BaseHTTPRequestHandler):
         disconnect = self._start_disconnect_watcher()
 
         def emit(event: str, data: dict[str, Any]) -> None:
+            self.wfile.write(sse_event(event, data))
+            self.wfile.flush()
+
+        def emit_in_flight(event: str, data: dict[str, Any]) -> None:
             try:
-                if disconnect.is_set():
-                    self._state().client.cancel()
+                if disconnect.is_set() or self._client_disconnected():
                     raise BrokenPipeError("client disconnected")
-                if self._client_disconnected():
-                    self._state().client.cancel()
-                    raise BrokenPipeError("client disconnected")
-                self.wfile.write(sse_event(event, data))
-                self.wfile.flush()
+                emit(event, data)
             except CLIENT_DISCONNECT_ERRORS:
                 self._state().client.cancel()
                 raise
 
         def on_token(text: str) -> None:
-            emit("delta", {"text": text, "session_id": request.session_id})
+            emit_in_flight("delta", {"text": text, "session_id": request.session_id})
 
         def on_progress(progress) -> None:
-            emit(
+            emit_in_flight(
                 f"progress.{progress.phase}",
                 _progress_payload(progress, session_id=request.session_id),
             )
 
         try:
-            with native_kv_request_context(endpoint="/chat/stream", payload=payload):
-                result = self._state().complete(
-                    request,
-                    on_progress=on_progress,
-                    on_token=on_token,
-                    should_cancel=lambda: disconnect.is_set() or self._client_disconnected(),
-                )
+            try:
+                with native_kv_request_context(endpoint="/chat/stream", payload=payload):
+                    result = self._state().complete(
+                        request,
+                        on_progress=on_progress,
+                        on_token=on_token,
+                        should_cancel=lambda: disconnect.is_set() or self._client_disconnected(),
+                    )
+            except RuntimeError as exc:
+                # A closed terminal stream no longer owns model cancellation.
+                disconnect.disarm()
+                emit("error", {"message": str(exc), "session_id": request.session_id})
+                emit("done", {"finish_reason": "error", "session_id": request.session_id})
+                return
             disconnect.disarm()
             reasoning = result.get("reasoning_content")
             if isinstance(reasoning, str) and reasoning:
@@ -906,11 +912,8 @@ class OrbitNativeHandler(BaseHTTPRequestHandler):
                 emit("tool_calls", {"tool_calls": result["tool_calls"], "session_id": request.session_id})
             emit("metrics", {"usage": result["usage"], "timings": result["timings"], "native": result["native"]})
             emit("done", {"finish_reason": result["finish_reason"], "session_id": request.session_id})
-        except RuntimeError as exc:
-            emit("error", {"message": str(exc), "session_id": request.session_id})
-            emit("done", {"finish_reason": "error", "session_id": request.session_id})
         except CLIENT_DISCONNECT_ERRORS:
-            self._state().client.cancel()
+            return
         finally:
             disconnect.stop()
 

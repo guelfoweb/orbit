@@ -7,7 +7,7 @@ import json
 import re
 
 from orbit.backend import ChatBackend, ChatResult
-from orbit.backend.base import Message, RecoverableBackendError, StreamConsumerAbort, StreamProgress
+from orbit.backend.base import Message, NativeAutoMixedOutputError, RecoverableBackendError, StreamConsumerAbort, StreamProgress
 from orbit.runtime import native_auto
 from orbit.runtime.capabilities import LocalCapabilities, discover_local_capabilities
 from orbit.runtime.client_state import ClientState
@@ -1005,21 +1005,34 @@ class ChatRuntime:
                  for message in messages[:-1]):
             messages.append({"role": "system", "content": native_auto.CONVERSATION_PROMPT})
         phase = "native_auto_after_tool" if after_tool else "native_auto"
-        loop = 2 if after_tool else 1
+        first_attempt = 2 if after_tool else 1
         max_tokens = reasoning_decision_budget(resolve_max_tokens("chat", max_tokens), self.backend)
-        if on_phase_start is not None:
-            on_phase_start(ModelPhaseStart(phase, streamed=False, attempt=loop, reason="tool_decision"))
-        with model_call_context(phase=phase, tools_mode="on"), self._temporary_backend_thinking(False):
-            if on_progress is None:
-                result = self.backend.chat(messages, temperature=temperature, max_tokens=max_tokens, tools=tools)
-            else:
-                result = self.backend.chat_stream(
-                    messages, temperature=temperature, max_tokens=max_tokens, tools=tools,
-                    on_delta=lambda _text: None, on_progress=on_progress,
-                )
-        if on_model_step is not None:
-            on_model_step(ModelStepMetrics.from_result(loop=loop, result=result, phase=phase))
-        return result
+        for attempt in range(first_attempt, 3):
+            reason = "tool_decision" if attempt == first_attempt else "mixed_output_retry"
+            if on_phase_start is not None:
+                on_phase_start(ModelPhaseStart(phase, streamed=False, attempt=attempt, reason=reason))
+            with model_call_context(phase=phase, tools_mode="on"), self._temporary_backend_thinking(False):
+                try:
+                    if on_progress is None:
+                        result = self.backend.chat(messages, temperature=temperature, max_tokens=max_tokens, tools=tools)
+                    else:
+                        result = self.backend.chat_stream(
+                            messages, temperature=temperature, max_tokens=max_tokens, tools=tools,
+                            on_delta=lambda _text: None, on_progress=on_progress,
+                        )
+                except NativeAutoMixedOutputError as exc:
+                    if after_tool:
+                        raise
+                    if attempt == 2:
+                        raise RecoverableBackendError(
+                            "The model could not complete a reply or a tool call. Please try again."
+                        ) from exc
+                    # Preserve the request and catalog. Only the next completion can authorize a call.
+                    messages = [*messages, {"role": "system", "content": native_auto.MIXED_OUTPUT_RETRY_PROMPT}]
+                    continue
+            if on_model_step is not None:
+                on_model_step(ModelStepMetrics.from_result(loop=attempt, result=result, phase=phase))
+            return result
 
     def _select_compact_document(self, workdir, allowed_tool_names):
         if (self.thinking_mode or getattr(self.backend, "reasoning_effort", None) not in (None, "none")

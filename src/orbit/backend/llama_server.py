@@ -43,7 +43,7 @@ from orbit.runtime.analysis_runtime import (
     ANALYSIS_PLAN_PHASE,
     ANALYSIS_STEP_PHASE,
 )
-from orbit.backend.base import RecoverableBackendError, ToolCallParseError
+from orbit.backend.base import NativeAutoMixedOutputError, RecoverableBackendError, ToolCallParseError
 from orbit.runtime.kv_diag import (
     current_phase,
     current_route_history_continuation,
@@ -76,9 +76,15 @@ class LlamaServerToolCallParseError(LlamaServerError, ToolCallParseError):
     """
 
 
+class LlamaServerNativeAutoMixedOutputError(LlamaServerToolCallParseError, NativeAutoMixedOutputError):
+    """The native server rejected a mixed response before publishing a call."""
+
+
 def _stream_error(message: str) -> LlamaServerError:
     """Type one server error event. Output-parse failures get the narrow type."""
-    lowered = message.lower()
+    lowered = message.strip().lower()
+    if lowered == MIXED_OUTPUT_ERROR.lower():
+        return LlamaServerNativeAutoMixedOutputError(message)
     if any(marker in lowered for marker in _TOOL_CALL_PARSE_MARKERS):
         return LlamaServerToolCallParseError(message)
     return LlamaServerError(message)

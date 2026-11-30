@@ -47,6 +47,10 @@ class ToolCallParseError(RecoverableBackendError):
     """
 
 
+class NativeAutoMixedOutputError(ToolCallParseError):
+    """A native AUTO response combined visible prose with a tool call."""
+
+
 class StreamConsumerAbort(Exception):
     """A stream consumer stopped its own call on purpose; the backend is fine.
 

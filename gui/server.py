@@ -1325,6 +1325,7 @@ def run_turn(state: GuiState, prompt: str, events: "queue.Queue[dict[str, Any] |
         emit({"type": "step", "step": _step_payload(step)})
 
     def on_phase_start(phase: Any) -> None:
+        _check_abort()
         emit({"type": "phase", "phase": phase.phase})
 
     try:
