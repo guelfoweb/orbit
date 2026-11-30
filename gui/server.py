@@ -72,10 +72,12 @@ class AdoptedServerError(RuntimeError):
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 if __package__:
+    from .model_launch import ModelLaunch, available_threads, steering_supported
     from .runtime_bundle import ACTIVE_ROOT, verify as _verify_runtime, runtime_environment
     from .source_links import current_source_links, clean_source_links, clean_search_results, search_result_links
     from .workspace_upload import AttachmentTooLarge, import_document, import_document_stream
 else:
+    from model_launch import ModelLaunch, available_threads, steering_supported
     from runtime_bundle import ACTIVE_ROOT, verify as _verify_runtime, runtime_environment
     from source_links import current_source_links, clean_source_links, clean_search_results, search_result_links
     from workspace_upload import AttachmentTooLarge, import_document, import_document_stream
@@ -323,6 +325,8 @@ class ServerManager:
         self._expected_gpu_driver = None
         self._expected_prefill = None
         self._expected_selection = []
+        self._expected_launch: ModelLaunch | None = None
+        self._direction_snapshot: tempfile.TemporaryDirectory | None = None
         self._lock = threading.Lock()
         self._closing = threading.Event()
         self._log_path = _REPO_ROOT / "gui" / "server.log"
@@ -418,9 +422,20 @@ class ServerManager:
                 continue
             if device == "intel-gpu" and key in {"threads", "threads_batch"}:
                 continue  # The selected GUI model already supplies these flags.
-            argv += ["--" + key.replace("_", "-"), str(value)]
+            flag = "--" + key.replace("_", "-")
+            if flag not in extra_args:
+                argv += [flag, str(value)]
         log = open(self._log_path, "ab")
+        snapshot = None
         try:
+            launch = self._expected_launch
+            if launch is not None and launch.direction_bytes is not None:
+                # Keep the validated bytes independent of subsequent edits to
+                # the user's file, including when restoring the previous launch.
+                snapshot = tempfile.TemporaryDirectory(prefix="orbit-direction-")
+                direction = Path(snapshot.name) / "steering.direction"
+                direction.write_bytes(launch.direction_bytes)
+                argv[argv.index("--dir-steering-file") + 1] = str(direction)
             if self._closing.is_set():
                 raise RuntimeError("interface is closing")
             self._process = subprocess.Popen(
@@ -431,8 +446,20 @@ class ServerManager:
                 start_new_session=True,
                 env=env,
             )
+            self._direction_snapshot = snapshot
+        except BaseException:
+            if snapshot is not None:
+                snapshot.cleanup()
+            raise
         finally:
             log.close()
+
+    def can_switch_model(self, *, connected: bool) -> bool:
+        return self.manages and not self.adopted and (not connected or self.can_disconnect)
+
+    def active_launch_options(self) -> dict:
+        launch = self._expected_launch
+        return launch.payload() if launch is not None and self.can_disconnect else ModelLaunch().payload()
 
     def _prefill_matches(self, props) -> bool:
         expected = getattr(self, '_expected_prefill', None)
@@ -498,12 +525,15 @@ class ServerManager:
                     matches = matches and acceleration.get('active') == requested
                     if requested == 'intel-gpu':
                         matches = matches and acceleration.get('offloaded_layers', 0) > 0 and acceleration.get('gpu_weight_bytes', 0) > 0
+                if self._expected_launch is not None:
+                    matches = matches and self._expected_launch.matches(props)
                 if matches and self._prefill_matches(props) and self._gpu_driver_matches() and self._process.poll() is None:
                     return True
             time.sleep(1.0)
         return False
 
-    def matches_loaded(self, model_id: str | None, model_path: str | None, accelerator: str) -> bool:
+    def matches_loaded(self, model_id: str | None, model_path: str | None, accelerator: str,
+                       launch: ModelLaunch | None = None) -> bool:
         """Reuse only the live owned process and its actual model/device selection."""
         with self._lock:
             if not self.manages or self.adopted or self._process is None or self._process.poll() is not None or not self._owns_listener():
@@ -512,6 +542,10 @@ class ServerManager:
             if self._process.poll() is not None or not self._owns_listener():
                 return False
             if not self._gpu_driver_matches() or not self._prefill_matches(props):
+                return False
+            if launch is not None and (
+                launch != (self._expected_launch or ModelLaunch()) or not launch.matches(props)
+            ):
                 return False
             active = props.get('acceleration') or {}
             if active.get('active') != accelerator:
@@ -523,7 +557,7 @@ class ServerManager:
             return bool(model_path and props.get('model_path') and
                         Path(model_path).resolve() == Path(props['model_path']).resolve())
 
-    def restart(self, extra_args: list[str]) -> bool:
+    def restart(self, extra_args: list[str], launch: ModelLaunch | None = None) -> bool:
         """Stop the current server (if we own it) and start a new one.
 
         MODEL-SWITCH-1: when the GUI adopted an already-running server it
@@ -546,25 +580,39 @@ class ServerManager:
                     "and retry the switch"
                 )
             previous = list(self._expected_selection)
+            previous_launch = self._expected_launch
             was_unloaded = self.unloaded
             if _RUNTIME_ROOT:
                 _verify_runtime(Path(_RUNTIME_ROOT))
             self.stop_locked()
-            self._spawn(extra_args)
-        ok = self.wait_ready()
-        if ok:
+            self._expected_launch = launch
+            try:
+                self._spawn([*extra_args, *launch.flags()] if launch is not None else extra_args)
+            except (OSError, RuntimeError) as exc:
+                spawn_error = exc
+            else:
+                spawn_error = None
+        if spawn_error is None and self.wait_ready():
             self.adopted = False
-        elif previous:
-            with self._lock:
-                self.stop_locked()
-                self._spawn(previous)
-            self.wait_ready()
-        else:
-            with self._lock:
-                self.stop_locked()
-                self._expected_selection = previous
-                self.unloaded = was_unloaded
-        return ok
+            return True
+
+        with self._lock:
+            self.stop_locked()
+            self._expected_selection = previous
+            self._expected_launch = previous_launch
+            self.unloaded = was_unloaded
+            restore = bool(previous and not self._closing.is_set())
+            if restore:
+                try:
+                    self._spawn(previous)
+                except (OSError, RuntimeError) as exc:
+                    _log(f"[gui] Could not restore the previous model: {exc}\n")
+                    restore = False
+        if restore and not self.wait_ready():
+            self.stop()
+        if spawn_error is not None:
+            raise spawn_error
+        return False
 
     def stop_locked(self, *, deadline: float | None = None) -> None:
         process = self._process
@@ -581,6 +629,9 @@ class ServerManager:
                 # A shutdown deadline never becomes an unbounded wait.
                 process.wait(timeout=remaining(10))
         self._process = None
+        if self._direction_snapshot is not None:
+            self._direction_snapshot.cleanup()
+            self._direction_snapshot = None
         timeout = remaining(30)
         if timeout:
             try:
@@ -618,6 +669,8 @@ class ServerManager:
             if not self._owns_listener() and self._server_reachable():
                 raise AdoptedServerError("The active server is not owned by this GUI. Stop it from its own terminal.")
             self.stop_locked()
+            self._expected_selection = []
+            self._expected_launch = None
             self.unloaded = True
 
 
@@ -646,6 +699,7 @@ def discover_model_rows(models_dir: Path | None = None) -> list[dict[str, Any]]:
         rows.append({"intel_gpu_ready": gpu_ready, "model": row.model, "available": available,
                      "verified": verified, "backend_ready": ready,
                      "selectable": available and verified and ready,
+                     "steering_supported": steering_supported(row.model_id),
                      "model_id": row.model_id,
                      "path": row.path_or_action if available else None})
     rows.sort(key=lambda row: (not (row["available"] and row["verified"]), row["model"].casefold()))
@@ -772,6 +826,7 @@ class GuiState:
             "model_id": props.get("model_id"),
             "acceleration": props.get("acceleration"),
             "directional_steering": props.get("directional_steering"),
+            "launch_options": self.manager.active_launch_options(),
             "context_length": context_length,
             "context_used": used,
             "message_count": len(self.runtime.messages),
@@ -783,7 +838,7 @@ class GuiState:
             "session": self._session_payload(),
             "cumulative_tokens": dict(self.cumulative_tokens),
             "manage_server": self.manager.manages,
-            "can_switch": self.manager.manages and not self.manager.adopted,
+            "can_switch": self.manager.can_switch_model(connected=bool(props)),
             "can_disconnect": self.manager.can_disconnect,
             "model_unloaded": self.manager.unloaded and not props,
             "reasoning_effort_levels": props.get("reasoning_effort_levels", []),
@@ -1485,8 +1540,11 @@ class GuiRequestHandler(BaseHTTPRequestHandler):
                 except Exception as exc:
                     self._send_json({"error": f"{type(exc).__name__}: {exc}"}, status=500)
                     return
-                self._send_json({"models": rows, "manage_server": self.server.state.manager.manages,
-                                 "can_switch": self.server.state.manager.manages and not self.server.state.manager.adopted})
+                manager = self.server.state.manager
+                self._send_json({"models": rows, "manage_server": manager.manages,
+                                 "can_switch": manager.can_switch_model(connected=manager._server_reachable()),
+                                 "launch_options": manager.active_launch_options(),
+                                 "max_threads": available_threads()})
         elif path == "/api/sessions":
             if self._api_guard():
                 self._send_json({"sessions": self.server.state.list_sessions()})
@@ -1607,7 +1665,7 @@ class GuiRequestHandler(BaseHTTPRequestHandler):
             if accelerator not in ('cpu', 'intel-gpu'):
                 self._send_json({'error': 'Choose CPU or Intel GPU.'}, status=400)
                 return
-            self._handle_model_switch(state, model_id, model_path, accelerator)
+            self._handle_model_switch(state, model_id, model_path, accelerator, payload.get("launch_options"))
             return
 
         if path == "/api/reset":
@@ -1746,7 +1804,8 @@ class GuiRequestHandler(BaseHTTPRequestHandler):
         finally:
             state.busy.release()
 
-    def _handle_model_switch(self, state: GuiState, model_id: str | None, model_path: str | None, accelerator: str = "cpu") -> None:
+    def _handle_model_switch(self, state: GuiState, model_id: str | None, model_path: str | None,
+                             accelerator: str = "cpu", launch_options: Any = None) -> None:
         manager = state.manager
         if accelerator not in ("cpu", "intel-gpu"):
             self._send_json({"error": "Choose CPU or Intel GPU."}, status=400)
@@ -1778,13 +1837,23 @@ class GuiRequestHandler(BaseHTTPRequestHandler):
             if selected is None:
                 self._send_json({"error": "Model unavailable, unsupported, or its native backend needs building."}, status=400)
                 return
+            try:
+                launch = (ModelLaunch.parse(launch_options, workdir=state.workdir, model_id=selected["model_id"],
+                                            accelerator=accelerator) if launch_options is not None else None)
+            except ValueError as exc:
+                self._send_json({"error": str(exc)}, status=400)
+                return
+            if launch is not None and manager._read_props().get("in_flight") is True:
+                self._send_json({"error": "Finish or stop the active response before applying startup settings."}, status=409)
+                return
             extra = (["--model-id", selected["model_id"]] if selected["model_id"]
                      else ["--model", str(selected["path"])])
             extra += ['--accelerator', accelerator]
             if accelerator == 'intel-gpu':
                 extra += ['--threads', '1', '--threads-batch', '1']
             try:
-                ok = manager.matches_loaded(selected['model_id'], selected['path'], accelerator) or manager.restart(extra)
+                options = {'launch': launch} if launch is not None else {}
+                ok = manager.matches_loaded(selected['model_id'], selected['path'], accelerator, **options) or manager.restart(extra, **options)
             except AdoptedServerError as exc:
                 self._send_json({"error": str(exc)}, status=409)
                 return
