@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import unittest
 from dataclasses import dataclass, field
+from unittest.mock import Mock
 
 from orbit.native_server.app import OrbitNativeHandler, OrbitNativeServer, _DisconnectWatcher
 from orbit.native_server.protocol import openai_chat_response, parse_chat_request
@@ -254,6 +255,45 @@ class NativeServerThinkTests(unittest.TestCase):
 
         self.assertEqual(called, [])
         self.assertTrue(watcher.is_set())
+
+    def test_disconnected_error_stream_cannot_cancel_next_native_request(self) -> None:
+        from orbit.runtime.native_auto import MIXED_OUTPUT_ERROR
+
+        state = Mock()
+        state.complete.side_effect = RuntimeError(MIXED_OUTPUT_ERROR)
+        watcher = _DisconnectWatcher(None, state.client.cancel)  # type: ignore[arg-type]
+        handler = Mock()
+        handler._state.return_value = state
+        handler._start_disconnect_watcher.return_value = watcher
+        events = []
+
+        def write(body: bytes) -> None:
+            events.append(body)
+            if len(events) == 1:
+                watcher._mark_disconnected()
+            else:
+                raise BrokenPipeError("client starts a retry after reading the error")
+
+        handler.wfile.write.side_effect = write
+        OrbitNativeHandler._native_stream(handler, {"messages": [{"role": "user", "content": "x"}]})
+        self.assertIn(MIXED_OUTPUT_ERROR.encode(), events[0])
+        self.assertIn(b"event: done", events[1])
+        state.client.cancel.assert_not_called()
+
+    def test_native_stream_still_cancels_on_in_flight_disconnect(self) -> None:
+        state = Mock()
+        def complete(request, *, on_token, **kwargs):
+            on_token("part of the answer")
+
+        state.complete.side_effect = complete
+        watcher = _DisconnectWatcher(None, state.client.cancel)  # type: ignore[arg-type]
+        handler = Mock()
+        handler._state.return_value = state
+        handler._start_disconnect_watcher.return_value = watcher
+        handler._client_disconnected.return_value = False
+        handler.wfile.write.side_effect = BrokenPipeError("client closed stream during generation")
+        OrbitNativeHandler._native_stream(handler, {"messages": [{"role": "user", "content": "x"}]})
+        state.client.cancel.assert_called_once_with()
 
     def test_json_ignores_client_disconnect_during_write(self) -> None:
         class _BrokenWriter:

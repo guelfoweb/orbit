@@ -14,6 +14,8 @@ import unittest
 from unittest.mock import Mock, patch
 
 import gui.server as gui
+from orbit.backend.base import NativeAutoMixedOutputError
+from orbit.runtime.native_auto import MIXED_OUTPUT_ERROR
 
 
 class GuiCompatibilityTests(unittest.TestCase):
@@ -307,6 +309,24 @@ class GuiCompatibilityTests(unittest.TestCase):
             fresh=self.state(root);restored=fresh.session_load(state.session_name)["messages"][-1]["metrics"]
             self.assertEqual(restored["elapsed"],done["elapsed"])
             self.assertEqual(restored["usage"]["completion_tokens"],5)
+
+    def test_stop_between_native_auto_attempts_skips_retry(self):
+        with tempfile.TemporaryDirectory() as root:
+            state = self.state(root)
+            state.backend.backend_props = Mock(return_value={})
+            state.backend.supports_native_auto_tools = Mock(return_value=True)
+
+            def fail(*args, **kwargs):
+                state.abort_event.set()
+                raise NativeAutoMixedOutputError(MIXED_OUTPUT_ERROR)
+
+            state.backend.chat_stream = Mock(side_effect=fail)
+            events = queue.Queue()
+            gui.run_turn(state, "hello", events)
+            emitted = list(events.queue)
+            state.backend.chat_stream.assert_called_once()
+            self.assertFalse(state.runtime.messages)
+            self.assertTrue(any(event and event["type"] == "aborted" for event in emitted))
 
     def test_session_roundtrip_and_path_escape_refused(self):
         with tempfile.TemporaryDirectory() as root:

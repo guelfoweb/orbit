@@ -1,6 +1,6 @@
 from dataclasses import replace
 from contextlib import redirect_stderr, redirect_stdout
-from io import StringIO
+from io import BytesIO, StringIO
 from types import SimpleNamespace
 import json
 from pathlib import Path
@@ -9,7 +9,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from orbit.backend import ChatResult
-from orbit.backend.base import RecoverableBackendError, ToolCallParseError
+from orbit.backend.base import NativeAutoMixedOutputError, RecoverableBackendError, ToolCallParseError
 from orbit.backend.llama_server import LlamaServerBackend, _parse_native_stream
 from orbit.native_llama.model_profiles import INKLING2_IQ1S_PROFILE_ID
 from orbit.runtime import ChatRuntime, native_auto
@@ -26,6 +26,13 @@ def _result(content="", *, finish="stop", calls=()):
 def _call(name="list_directory", arguments='{"path":"."}'):
     return {"id": "test-call", "type": "function",
             "function": {"name": name, "arguments": arguments}}
+
+
+def _wire(*events):
+    return BytesIO(b"".join(
+        f"event: {event}\ndata: {json.dumps(payload)}\n\n".encode()
+        for event, payload in events
+    ))
 
 
 class FakeBackend:
@@ -149,6 +156,97 @@ class NativeAutoToolsTests(unittest.TestCase):
                                      allowed_tool_names=("list_directory",))
                 loop.assert_not_called()
 
+    def test_mixed_wire_error_retries_once_with_same_context_and_catalog(self):
+        for streamed, finish_with_tool in ((True, True), (False, False)):
+            with self.subTest(streamed=streamed), TemporaryDirectory() as tmp:
+                backend = LlamaServerBackend(base_url="http://127.0.0.1:12120", timeout=1, model="test")
+                runtime = ChatRuntime(backend)
+                runtime.messages.extend([
+                    {"role": "user", "content": "Hello."},
+                    {"role": "assistant", "content": "Hello!"},
+                ])
+                mixed = _wire(("delta", {"text": "Rejected commentary"}),
+                              ("error", {"message": native_auto.MIXED_OUTPUT_ERROR}))
+                if finish_with_tool:
+                    accepted = _wire(("tool_calls", {"tool_calls": [_call()]}),
+                                     ("done", {"finish_reason": "tool_calls"}))
+                else:
+                    accepted = _wire(("delta", {"text": "Accepted answer."}),
+                                     ("done", {"finish_reason": "stop"}))
+                visible, phases = [], []
+                with (
+                    patch.object(backend, "supports_native_auto_tools", return_value=True),
+                    patch.object(backend, "_is_orbit_native_backend", return_value=True),
+                    patch.object(backend, "_props_or_empty", return_value={}),
+                    patch.object(backend, "display_model_name", return_value="test"),
+                    patch("orbit.backend.llama_server.urlopen", side_effect=(mixed, accepted)) as wire,
+                    patch.object(runtime, "_run_tool_loop_for_request", return_value=_result("Listed.")) as loop,
+                ):
+                    result = runtime.ask_auto(
+                        "Can you help?", workdir=Path(tmp), temperature=0, max_tokens=2048,
+                        on_progress=(lambda _: None) if streamed else None,
+                        on_final_delta=visible.append, on_phase_start=phases.append,
+                    )
+                self.assertEqual(wire.call_count, 2)
+                initial, repair = [json.loads(call.args[0].data) for call in wire.call_args_list]
+                self.assertEqual(initial["messages"][0]["content"], native_auto.SYSTEM_PROMPT)
+                self.assertEqual(initial["tools"], repair["tools"])
+                self.assertEqual(repair["messages"], [*initial["messages"], {
+                    "role": "system", "content": native_auto.MIXED_OUTPUT_RETRY_PROMPT,
+                }])
+                self.assertIn({"role": "user", "content": "Can you help?"}, repair["messages"])
+                self.assertNotIn(native_auto.MIXED_OUTPUT_RETRY_PROMPT, str(runtime.messages))
+                self.assertNotIn("Rejected commentary", str(runtime.messages) + str(visible))
+                self.assertEqual([(phase.attempt, phase.reason) for phase in phases],
+                                 [(1, "tool_decision"), (2, "mixed_output_retry")])
+                if finish_with_tool:
+                    loop.assert_called_once()
+                    self.assertEqual(loop.call_args.kwargs["initial_tool_calls"], _call())
+                    self.assertEqual(result.content, "Listed.")
+                else:
+                    loop.assert_not_called()
+                    self.assertEqual(visible, ["Accepted answer."])
+
+    def test_failed_retry_never_dispatches(self):
+        for second in (
+            NativeAutoMixedOutputError(native_auto.MIXED_OUTPUT_ERROR),
+            _result("Still mixed", finish="tool_calls", calls=[_call()]),
+        ):
+            with self.subTest(second=second):
+                backend = FakeBackend(_result())
+                runtime = ChatRuntime(backend)
+                failed = NativeAutoMixedOutputError(native_auto.MIXED_OUTPUT_ERROR)
+                with (
+                    patch.object(backend, "chat", side_effect=(failed, second)) as request,
+                    patch.object(runtime, "_run_tool_loop_for_request") as loop,
+                    self.assertRaises(RecoverableBackendError) as failure,
+                ):
+                    runtime.ask_auto("List the directory.", workdir=".", temperature=0, max_tokens=2048)
+                self.assertEqual(request.call_count, 2)
+                loop.assert_not_called()
+                if isinstance(second, NativeAutoMixedOutputError):
+                    self.assertIn("could not complete", str(failure.exception))
+
+    def test_unrelated_wire_errors_never_trigger_mixed_output_retry(self):
+        for message in ("failed to parse input at pos 6", "Backend timed out",
+                        "upstream failure: " + native_auto.MIXED_OUTPUT_ERROR):
+            with self.subTest(message=message):
+                backend = FakeBackend(_result())
+                runtime = ChatRuntime(backend)
+
+                def fail(*args, **kwargs):
+                    return _parse_native_stream(_wire(("error", {"message": message})),
+                                                on_delta=lambda _: None, on_progress=None)
+
+                with (
+                    patch.object(backend, "chat", side_effect=fail) as request,
+                    patch.object(runtime, "_run_tool_loop_for_request") as loop,
+                    self.assertRaises(RecoverableBackendError),
+                ):
+                    runtime.ask_auto("List the directory.", workdir=".", temperature=0, max_tokens=2048)
+                request.assert_called_once()
+                loop.assert_not_called()
+
     def test_model_can_continue_after_observation_with_same_executor(self):
         responses = iter((
             _result(finish="tool_calls", calls=[_call()]),
@@ -216,7 +314,10 @@ class NativeAutoToolsTests(unittest.TestCase):
         store.raw_excerpt.assert_not_called()
 
     def test_rejected_followup_preserves_observation_as_no_tool_final(self):
-        for followup in (_result('{"command":"pwd"}'), ToolCallParseError("Invalid frame")):
+        for followup in (
+            _result('{"command":"pwd"}'), ToolCallParseError("Invalid frame"),
+            NativeAutoMixedOutputError(native_auto.MIXED_OUTPUT_ERROR),
+        ):
             with self.subTest(followup=followup), TemporaryDirectory() as tmp:
                 backend = FakeBackend(_result())
                 responses = iter((_result(finish="tool_calls", calls=[_call()]), followup))
