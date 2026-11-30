@@ -50,6 +50,18 @@ python3 -m gui.server --base-url http://127.0.0.1:12120 --workdir .
 Open [Orbit](http://127.0.0.1:8770/). The model badge shows the live scale
 and its tooltip shows the activation component.
 
+## Choose tools
+
+Use **Tools → Custom…** to select individual tools, then choose **Use selected
+tools**. Reopen the list with **Configure tools**. **Off** hides attachment and
+web search actions. The custom selection stays available when you switch modes
+or refresh the browser.
+
+**Terminal commands** can read or edit workspace files, run shell commands and
+perform a web search. It enables the attachment and web search actions.
+**Read web pages from a URL** can fetch a page from its address. Folder listings,
+system information and text file creation can each be enabled separately.
+
 ## Documents
 
 **All tools** is the default. Attach a PDF or DOCX up to 32 MiB, or name an

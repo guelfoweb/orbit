@@ -8,8 +8,11 @@ let nearBottom = true, historyPending = true, conversationEpoch = 0;
 let committedMessages=[], metricsSession=null, metricsWorkdir="";
 let reasoningRequired=false, backendThinking=false, effortSupported=false, settingsSaving=false, settingsEpoch=0, confirmedSettings=null;
 let uploads=[], uploading=false, panelEpoch=0, recentEpoch=0, recentStamp=null;
+let toolChoices = {};
 const busy = () => localBusy || remoteBusy || switching || settingsSaving || uploading;
-const documentTools = () => ["on","terminal"].includes(els.tools.value);
+const terminalSelected = () => els.tools.value === "custom" &&
+  confirmedSettings?.selected_tools?.includes("exec_shell_full_command");
+const documentTools = () => ["on","terminal"].includes(els.tools.value) || terminalSelected();
 const esc = value => String(value ?? "").replaceAll("&","&amp;").replaceAll("<","&lt;").replaceAll(">","&gt;").replaceAll('"',"&quot;").replaceAll("'","&#39;");
 async function api(path, body) {
   const res = await fetch(path, {method:body === undefined ? "GET":"POST",headers:{...GUI_HEADER,...(body === undefined ? {}:{"Content-Type":"application/json"})},body:body === undefined ? undefined:JSON.stringify(body)});
@@ -35,7 +38,14 @@ function syncControls() {
   $("disconnect-btn").disabled = locked || !canDisconnect;
   els.send.classList.toggle("hidden",generating);
   els.stop.classList.toggle("hidden",!generating);
-  for (const el of [els.reset,els.tools,els.compactBtn,$("attach-btn"),$("web-btn"),$("research-action"),$("document-action")]) el.disabled = locked;
+  for (const el of [els.reset,els.tools,els.compactBtn,$("configure-tools")]) el.disabled = locked;
+  const workspaceTools = documentTools();
+  for (const id of ["attach-btn","document-action","web-btn","research-action"]) {
+    $(id).hidden = !workspaceTools;
+    $(id).disabled = locked || !workspaceTools;
+  }
+  $("configure-tools").hidden = els.tools.value !== "custom";
+  els.tools.querySelector('[value="custom"]').disabled = !Object.keys(toolChoices).length;
   els.think.disabled=locked || els.tools.value === "script";
   els.panelContent.querySelectorAll(".model-accelerator,[data-action-lock],.session-open,.session-delete,.session-actions button")
     .forEach(el => el.disabled = locked || el.dataset.unavailable === "true");
@@ -54,6 +64,7 @@ async function refreshStatus() {
   polling = true;
   try {
     const data = await api("/api/status");
+    toolChoices = data.tool_choices || {};
     connected = data.connected;
     canDisconnect = Boolean(data.can_disconnect);
     remoteBusy = data.busy;
@@ -524,6 +535,37 @@ function showSettings() {
   };
   syncControls();
 }
+function showToolSelection() {
+  if (busy() || !Object.keys(toolChoices).length) return;
+  const saved = confirmedSettings?.selected_tools || [];
+  const selected = new Set(saved.length ? saved : Object.keys(toolChoices));
+  const choices = Object.entries(toolChoices).map(([id,label]) => `
+    <label class="tool-choice">
+      <input type="checkbox" name="tool" data-action-lock value="${esc(id)}"${selected.has(id) ? " checked" : ""}>
+      <span>${esc(label)}${id === "exec_shell_full_command" ? '<small>Terminal handles attachments and web search and can run shell commands.</small>' : ""}</span>
+    </label>`).join("");
+  openPanel("Choose tools", `
+    <form id="tool-selection-form" class="tool-selection">
+      <fieldset class="tool-choice-list">
+        <legend class="sr-only">Enabled tools</legend>
+        ${choices}
+      </fieldset>
+      <button class="primary" type="submit" data-action-lock>Use selected tools</button>
+      <p id="settings-feedback" role="status"></p>
+    </form>`);
+  const form = $("tool-selection-form");
+  form.onsubmit = async event => {
+    event.preventDefault();
+    const selectedTools = [...new FormData(event.currentTarget).getAll("tool")];
+    if (!selectedTools.length) {
+      $("settings-feedback").textContent = "Select at least one tool or choose Off.";
+      return;
+    }
+    if (await pushSettings({tools:"custom", selected_tools:selectedTools}) &&
+        $("tool-selection-form") === form) closePanel();
+  };
+  syncControls();
+}
 function setUploads(files) {
   uploads=files;
   const tray=$("attachments");
@@ -543,13 +585,13 @@ function setUploads(files) {
   if (files.length) {
     const hint=addNode("attachment-help",tray);
     hint.id="attachment-help";
-    hint.textContent="Select All tools or Terminal only to read the attached files.";
+    hint.textContent="Enable the Terminal tool to read the attached files.";
   }
   tray.classList.toggle("hidden",!files.length);
   syncControls();
 }
 async function attachFiles(files) {
-  if (busy() || !files.length) return;
+  if (busy() || !documentTools() || !files.length) return;
   uploading=true;syncControls();
   const failures=[];
   try {
@@ -565,12 +607,8 @@ async function attachFiles(files) {
   notice(failures.join(" "));
   els.prompt.focus();
 }
-async function draftResearch() {
-  if (busy())return;
-  if(els.tools.value!=="on"){
-    els.tools.value="on";
-    if(!await pushSettings())return;
-  }
+function draftResearch() {
+  if (busy() || !documentTools()) return;
   const existing=els.prompt.value.trim();
   const starter="Search the web for";
   if(existing.toLowerCase()===starter.toLowerCase()) els.prompt.value=starter+" ";
@@ -888,7 +926,16 @@ async function compact(type) {
 els.send.onclick=send;
 els.prompt.oninput=autoGrow;
 els.prompt.onkeydown=event=>{if(event.key === "Enter" && !event.shiftKey && !event.isComposing){event.preventDefault();send();}};
-els.tools.onchange=()=>pushSettings();els.think.onchange=()=>pushSettings();
+els.tools.onchange=()=>{
+  if (els.tools.value === "custom") {
+    els.tools.value = confirmedSettings?.tools || "on";
+    showToolSelection();
+  } else {
+    void pushSettings();
+  }
+};
+$("configure-tools").onclick=showToolSelection;
+els.think.onchange=()=>pushSettings();
 $("disconnect-btn").onclick=async()=>{
   if (busy() || !canDisconnect) return;
   switching=true;disconnecting=true;syncControls();notice("Unloading the model…");
@@ -902,14 +949,17 @@ $("disconnect-btn").onclick=async()=>{
 $("models-btn").onclick=showModels;$("sessions-btn").onclick=showSessions;
 $("header-model").onclick=showModels;$("welcome-model").onclick=showModels;$("settings-btn").onclick=showSettings;
 $("research-action").onclick=$("web-btn").onclick=draftResearch;
-$("document-action").onclick=$("attach-btn").onclick=()=>{$("file-input").click();};
+$("document-action").onclick=$("attach-btn").onclick=()=>{
+  if (!busy() && documentTools()) $("file-input").click();
+};
 $("file-input").onchange=event=>{void attachFiles(Array.from(event.target.files));event.target.value="";};
 const composerCard=document.querySelector(".composer-card");
 composerCard.ondragover=event=>{
   if(!event.dataTransfer.types.includes("Files"))return;
   event.preventDefault();
-  event.dataTransfer.dropEffect=busy()?"none":"copy";
-  composerCard.classList.toggle("drop-target",!busy());
+  const available = !busy() && documentTools();
+  event.dataTransfer.dropEffect=available?"copy":"none";
+  composerCard.classList.toggle("drop-target",available);
 };
 composerCard.ondragleave=event=>{if(!composerCard.contains(event.relatedTarget))composerCard.classList.remove("drop-target");};
 composerCard.ondrop=event=>{

@@ -520,6 +520,7 @@ class ChatRuntime:
         on_model_step: Callable[[ModelStepMetrics], None] | None = None,
         on_phase_start: Callable[[ModelPhaseStart], None] | None = None,
         allowed_tool_names: tuple[str, ...] | None = None,
+        allow_workspace_media: bool = True,
     ) -> ChatResult:
         self._begin_user_turn()
         _visible_delta = on_final_delta
@@ -532,6 +533,7 @@ class ChatRuntime:
         resolution = self._file_input_environment(workdir).resolve(
             prompt,
             allowed_tool_names=allowed_tool_names,
+            allow_workspace_media=allow_workspace_media,
         )
         media_result = self._ask_media_if_referenced(
             prompt,

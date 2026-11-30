@@ -245,6 +245,62 @@ class GuiCompatibilityTests(unittest.TestCase):
             with self.subTest(payload=payload),self.assertRaises(ValueError):gui._parse_settings(payload)
         self.assertEqual(gui._parse_settings({}).max_tokens,2048)
 
+    def test_custom_tools_are_validated_and_normalized(self):
+        for selected in (None, [], ["unknown"], ["verify_artifact"], ["system_info", "system_info"], [{}]):
+            with self.subTest(selected=selected), self.assertRaises(ValueError):
+                gui._parse_settings({"tools": "custom", "selected_tools": selected})
+        settings = gui._parse_settings({"tools": "custom", "selected_tools": ["system_info", "fetch_url"]})
+        self.assertEqual(settings.as_payload()["selected_tools"], ["fetch_url", "system_info"])
+        self.assertEqual(settings.restrict_tools(("system_info", "write_artifact")), ("system_info",))
+        self.assertFalse(settings.can_attach_files)
+        self.assertTrue(gui._parse_settings({
+            "tools": "custom", "selected_tools": ["exec_shell_full_command"],
+        }).can_attach_files)
+
+    def test_custom_selection_limits_the_native_catalog_and_dispatch(self):
+        from orbit.backend import ChatResult
+        with tempfile.TemporaryDirectory() as root:
+            state = self.state(root)
+            state.apply_settings(gui._parse_settings({"tools": "custom", "selected_tools": ["system_info"]}))
+            state.backend.backend_props = Mock(return_value={})
+            state.backend.supports_native_auto_tools = Mock(return_value=True)
+            state.backend.supports_exact_context_admission = Mock(return_value=False)
+            denied = {"id": "outside-selection", "type": "function",
+                      "function": {"name": "list_directory", "arguments": '{"path":"."}'}}
+            response = ChatResult("", "test", "tool_calls", [denied], 10, 8, 0, None, None)
+            with (
+                patch.object(state.backend, "chat_stream", return_value=response) as chat,
+                patch("orbit.runtime.tool_backends.execute_tool") as execute,
+                patch("orbit.runtime.file_input_resolver.load_referenced_media") as load_media,
+            ):
+                events = queue.Queue()
+                gui.run_turn(state, "List the directory and describe fixture.png.", events)
+            load_media.assert_not_called()
+            chat.assert_called_once()
+            self.assertEqual([tool["function"]["name"] for tool in chat.call_args.kwargs["tools"]], ["system_info"])
+            execute.assert_not_called()
+            self.assertTrue(any(event and event.get("type") == "error" for event in events.queue))
+            self.assertEqual(state.runtime.messages, [])
+
+    def test_custom_mode_is_refused_for_a_legacy_runtime_without_media_scoping(self):
+        with patch.object(gui, "_CUSTOM_TOOLS_SUPPORTED", False):
+            with self.assertRaisesRegex(ValueError, "runtime.*file scoping"):
+                gui._parse_settings({"tools": "custom", "selected_tools": ["system_info"]})
+            self.assertEqual(gui._parse_settings({"tools": "on"}).tools, "on")
+
+    def test_context_count_uses_selected_tools_and_invalidates_on_change(self):
+        with tempfile.TemporaryDirectory() as root:
+            state = self.state(root)
+            state.runtime.messages.append({"role": "user", "content": "hello"})
+            state.backend.count_chat_tokens = Mock(return_value=SimpleNamespace(tokens=10))
+            state.apply_settings(gui._parse_settings({"tools": "custom", "selected_tools": ["fetch_url"]}))
+            key = state._context_cache_key()
+            self.assertEqual(state.context_used_tokens(), 10)
+            tools = state.backend.count_chat_tokens.call_args.kwargs["tools"]
+            self.assertEqual([tool["function"]["name"] for tool in tools], ["fetch_url"])
+            state.apply_settings(gui._parse_settings({"tools": "custom", "selected_tools": ["system_info"]}))
+            self.assertNotEqual(key, state._context_cache_key())
+
     def test_named_effort_settings_reach_backend_and_survive_new_conversation(self):
         from orbit.reasoning import REASONING_EFFORT_LEVELS
         with tempfile.TemporaryDirectory() as root:

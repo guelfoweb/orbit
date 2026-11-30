@@ -6,7 +6,7 @@
 <meta name="theme-color" content="#172f2d">
 <title>Orbit · Workspace</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='18' fill='%23172f2d'/%3E%3Ccircle cx='32' cy='32' r='17' fill='none' stroke='%23d1e8cc' stroke-width='3'/%3E%3Ccircle cx='48' cy='22' r='6' fill='%23d1e8cc'/%3E%3C/svg%3E">
-<link rel="stylesheet" href="/static/style.css?v=30">
+<link rel="stylesheet" href="/static/style.css?v=31">
 </head>
 <body>
 <svg class="icon-library" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
@@ -62,8 +62,8 @@
       <h2>How can Orbit help?</h2>
       <button id="welcome-model" class="load-model">Choose a model <span aria-hidden="true">↗</span></button>
       <div class="suggestions">
-        <button id="research-action"><svg class="icon" aria-hidden="true"><use href="#i-globe"/></svg><span><strong>Research the web</strong><small>Ask for sources</small></span></button>
-        <button id="document-action"><svg class="icon" aria-hidden="true"><use href="#i-clip"/></svg><span><strong>Work with a file</strong><small>Attach a document</small></span></button>
+        <button id="research-action" hidden><svg class="icon" aria-hidden="true"><use href="#i-globe"/></svg><span><strong>Research the web</strong><small>Ask for sources</small></span></button>
+        <button id="document-action" hidden><svg class="icon" aria-hidden="true"><use href="#i-clip"/></svg><span><strong>Work with a file</strong><small>Attach a document</small></span></button>
         <button data-prompt="Help me write a small script for "><svg class="icon" aria-hidden="true"><use href="#i-code"/></svg><span><strong>Draft a script</strong><small>Describe what it should do</small></span></button>
       </div>
     </section>
@@ -76,9 +76,10 @@
       <textarea id="prompt" rows="1" placeholder="Message Orbit…" autocomplete="off"></textarea>
       <div class="composer-bottom">
         <div id="controls">
-          <button id="attach-btn" class="icon-btn" aria-label="Attach files" title="Attach PDF or DOCX up to 32 MiB, or UTF-8 text up to 720 KiB"><svg class="icon" aria-hidden="true"><use href="#i-clip"/></svg></button>
-          <button id="web-btn" class="icon-btn" aria-label="Draft a web search" title="Draft a web search with sources"><svg class="icon" aria-hidden="true"><use href="#i-globe"/></svg></button>
-          <label class="toggle" title="Choose which tools Orbit sends to the model"><span>Tools</span><select id="tools-toggle" aria-label="Tools"><option value="off">Off</option><option value="on" selected>All tools</option><option value="terminal" disabled hidden>Terminal only</option><option value="script" disabled>Script workspace</option></select></label>
+          <button id="attach-btn" hidden class="icon-btn" aria-label="Attach files" title="Attach PDF or DOCX up to 32 MiB, or UTF-8 text up to 720 KiB"><svg class="icon" aria-hidden="true"><use href="#i-clip"/></svg></button>
+          <button id="web-btn" hidden class="icon-btn" aria-label="Draft a web search" title="Draft a web search with sources"><svg class="icon" aria-hidden="true"><use href="#i-globe"/></svg></button>
+          <label class="toggle" title="Choose which tools Orbit sends to the model"><span>Tools</span><select id="tools-toggle" aria-label="Tools"><option value="off">Off</option><option value="on" selected>All tools</option><option value="custom">Custom…</option><option value="terminal" disabled hidden>Terminal only</option><option value="script" disabled>Script workspace</option></select></label>
+          <button id="configure-tools" class="ghost" type="button" hidden>Configure tools</button>
           <label class="toggle" title="Request model reasoning"><span id="reasoning-toggle-label">Reasoning effort</span><select id="reasoning-effort" aria-label="Reasoning effort"><option value="none">None</option><option value="high">High</option></select></label>
           <span id="reasoning-note" class="reasoning-note hidden">Always active</span>
         </div>
@@ -91,6 +92,6 @@
 <div id="panel-backdrop" class="hidden"></div>
 <aside id="side-panel" class="hidden" role="dialog" aria-modal="true" aria-label="Orbit panel" tabindex="-1"><div class="panel-top"><h2 id="panel-title">Orbit</h2><button id="panel-close" class="icon-btn" aria-label="Close panel">×</button></div><div id="panel-content"></div></aside>
 <script src="/static/markdown.js?v=22"></script>
-<script src="/static/app.js?v=31"></script>
+<script src="/static/app.js?v=32"></script>
 </body>
 </html>

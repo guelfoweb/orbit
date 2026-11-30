@@ -1955,9 +1955,15 @@ class ContinueEnvironment:
 class FileInputEnvironment:
     resolver: FileInputResolver
 
-    def resolve(self, prompt: str, *, allowed_tool_names: tuple[str, ...] | None) -> FileResolutionResult:
+    def resolve(
+        self,
+        prompt: str,
+        *,
+        allowed_tool_names: tuple[str, ...] | None,
+        allow_workspace_media: bool = True,
+    ) -> FileResolutionResult:
         try:
-            images, audios = self.resolver.resolve_media(prompt)
+            images, audios = self.resolver.resolve_media(prompt) if allow_workspace_media else ([], [])
         except ValueError as exc:
             return FileResolutionResult(images=[], audios=[], bypass_tool_route=False, error=str(exc))
         return FileResolutionResult(
