@@ -38,15 +38,23 @@ class OrbitActivationHistory {
     this.history = history;
     this.nodes.stage.textContent = `· ${stageLabel}`;
     const trials = new Map(history.samples.map(item => [item.step, item.scale]));
-    const selected = this.nodes.trial.value;
-    this.nodes.trial.replaceChildren(new Option("Latest trial", ""), ...[...trials].map(([step, scale], index) =>
-      new Option(`Trial ${index + 1} · scale ${scale}`, step)));
-    this.nodes.trial.value = trials.has(selected) ? selected : "";
-    const metric = this.nodes.metric.value;
+    const trialKey = JSON.stringify([...trials]);
+    if (this.trialKey !== trialKey) {
+      this.trialKey = trialKey;
+      const selected = this.nodes.trial.value;
+      this.nodes.trial.replaceChildren(new Option("Latest trial", ""), ...[...trials].map(([step, scale], index) =>
+        new Option(`Trial ${index + 1} · scale ${scale}`, step)));
+      this.nodes.trial.value = trials.has(selected) ? selected : "";
+    }
     const hidden = history.samples[0].values.filter((_, index) => index >= 4 && (index - 4) % 3 === 0);
-    this.nodes.metric.replaceChildren(new Option("Directional projection", "0"), new Option("Activation RMS", "2"),
-      ...hidden.map((index, i) => new Option(`Hidden ${index}`, String(5 + i * 3))));
-    this.nodes.metric.value = [...this.nodes.metric.options].some(option => option.value === metric) ? metric : "0";
+    const hiddenKey = hidden.join(",");
+    if (this.hiddenKey !== hiddenKey) {
+      this.hiddenKey = hiddenKey;
+      const metric = this.nodes.metric.value;
+      this.nodes.metric.replaceChildren(new Option("Directional projection", "0"), new Option("Activation RMS", "2"),
+        ...hidden.map((index, i) => new Option(`Hidden ${index}`, String(5 + i * 3))));
+      this.nodes.metric.value = [...this.nodes.metric.options].some(option => option.value === metric) ? metric : "0";
+    }
     this.render();
   }
 

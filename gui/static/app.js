@@ -4,7 +4,7 @@ let labPage = location.pathname === "/lab";
 const $ = id => document.getElementById(id);
 const els = Object.fromEntries(Object.entries({conn:"conn-badge",model:"model-badge",tools:"tools-toggle",think:"reasoning-effort",reset:"reset-btn",stop:"stop-btn",transcript:"transcript",hint:"empty-hint",phase:"status-phase",progress:"status-progress",rate:"status-rate",context:"status-context",tokens:"status-tokens",prompt:"prompt",send:"send-btn",panel:"side-panel",panelContent:"panel-content",backdrop:"panel-backdrop",compactWrap:"compact-wrap",compactBtn:"compact-btn",compactMenu:"compact-menu"}).map(([k,v]) => [k,$(v)]));
 let localBusy = false, remoteBusy = false, connected = false, switching = false, generating = false, canDisconnect = false, disconnecting = false;
-let contextCapacity = 0, currentModelId = null, currentAccelerator = "cpu", polling = false, lastFocus = null;
+let contextCapacity = 0, currentModelId = null, currentAccelerator = "cpu", statusPoll = null, lastFocus = null;
 let nearBottom = true, historyPending = true, conversationEpoch = 0;
 let committedMessages=[], metricsSession=null, metricsWorkdir="";
 let reasoningRequired=false, backendThinking=false, effortSupported=false, settingsSaving=false, settingsEpoch=0, confirmedSettings=null;
@@ -109,10 +109,12 @@ function syncControls() {
   $("attachment-help")?.classList.toggle("hidden",!uploads.length || documentTools());
   if (!locked) els.phase.textContent = connected ? "Ready":"No model loaded";
 }
-async function refreshStatus() {
-  if (polling) return;
+function refreshStatus() {
+  if (!statusPoll) statusPoll = readStatus().finally(() => { statusPoll = null; });
+  return statusPoll;
+}
+async function readStatus() {
   const statusSettingsEpoch=settingsEpoch;
-  polling = true;
   try {
     const data = await api("/api/status");
     toolChoices = data.tool_choices || {};
@@ -181,7 +183,7 @@ async function refreshStatus() {
     connected = false;canDisconnect = false;
     els.conn.textContent = "Interface offline";
     els.conn.className = "badge off";
-  } finally {polling = false;syncControls();}
+  } finally {syncControls();}
 }
 function reflectSettings(settings) {
   confirmedSettings={...settings};backendThinking=Boolean(settings.think);
@@ -660,11 +662,8 @@ async function showLab() {
       $("lab-feedback").textContent = "";
       if (variant.value !== "custom") {
         labVariants.set(labSelection, "custom");
-        render(false);
-      } else {
-        renderResult("lab-baseline", null);
-        syncControls();
       }
+      render(false);
     };
     goal.oninput = () => {
       if (variant.value === "custom") labCustomExpected = goal.value;
@@ -680,6 +679,8 @@ async function showLab() {
       feedback.textContent = message;
       try {
         const done = await action();
+        // A poll started during a temporary LAB launch may hold stale status.
+        if (statusPoll) await statusPoll;
         await refreshStatus();
         if (epoch === panelEpoch) {
           feedback.textContent = done;
