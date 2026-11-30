@@ -73,12 +73,12 @@ class AdoptedServerError(RuntimeError):
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 if __package__:
-    from .model_launch import ModelLaunch, available_threads, cgroup_memory_budget, cpu_model_memory_error, steering_supported
+    from .model_launch import ModelLaunch, available_threads, cgroup_memory_budget, cpu_model_memory_error, release_model_pages, steering_supported
     from .runtime_bundle import ACTIVE_ROOT, verify as _verify_runtime, runtime_environment
     from .source_links import current_source_links, clean_source_links, clean_search_results, search_result_links
     from .workspace_upload import AttachmentTooLarge, import_direction_stream, import_document, import_document_stream
 else:
-    from model_launch import ModelLaunch, available_threads, cgroup_memory_budget, cpu_model_memory_error, steering_supported
+    from model_launch import ModelLaunch, available_threads, cgroup_memory_budget, cpu_model_memory_error, release_model_pages, steering_supported
     from runtime_bundle import ACTIVE_ROOT, verify as _verify_runtime, runtime_environment
     from source_links import current_source_links, clean_source_links, clean_search_results, search_result_links
     from workspace_upload import AttachmentTooLarge, import_direction_stream, import_document, import_document_stream
@@ -355,6 +355,7 @@ class ServerManager:
         # Extra fixed args (threads, ctx, ...) beyond the model selection.
         self.server_args = list(server_args or [])
         self._process: subprocess.Popen | None = None
+        self._owned_model_path: Path | None = None
         # True once start() adopted an already-running orbit server this GUI
         # did not spawn: it is usable, but it can never be restarted from here.
         self.adopted = False
@@ -462,6 +463,15 @@ class ServerManager:
             flag = "--" + key.replace("_", "-")
             if flag not in extra_args:
                 argv += [flag, str(value)]
+        model_path = None
+        if (hasattr(os, "posix_fadvise") and cgroup_memory_budget() is not None
+                and extra_args[:1] in (["--model-id"], ["--model"])):
+            # Remember the launch target while the model store configuration is
+            # current. Cache release will never resolve a later selection.
+            try:
+                model_path = self._launch_model_path(self._parse_model_launch(extra_args))
+            except (OSError, ValueError, KeyError):
+                pass
         log = open(self._log_path, "ab")
         snapshot = None
         try:
@@ -483,6 +493,7 @@ class ServerManager:
                 start_new_session=True,
                 env=env,
             )
+            self._owned_model_path = model_path
             self._direction_snapshot = snapshot
         except BaseException:
             if snapshot is not None:
@@ -607,29 +618,37 @@ class ServerManager:
             return bool(model_path and props.get('model_path') and
                         Path(model_path).resolve() == Path(props['model_path']).resolve())
 
-    def cpu_switch_memory_error(self, selection: list[str]) -> str | None:
-        budget = cgroup_memory_budget()
-        if budget is None:
-            return None
-
-        from orbit.native_llama.model_registry import get_manifest, resolve_model, resolve_models_dir
+    def _parse_model_launch(self, selection: list[str]) -> argparse.Namespace:
         from orbit.native_server.app import build_parser
 
-        args = build_parser().parse_args([*self.server_args, *selection])
-        if args.low_memory:
-            return None
+        return build_parser().parse_args([*self.server_args, *selection])
+
+    @staticmethod
+    def _launch_model_path(args: argparse.Namespace) -> Path:
+        from orbit.native_llama.model_registry import get_manifest, resolve_model, resolve_models_dir
+
         # A registered ID can appear on multiple discovery rows. Check the
         # canonical target the child resolves, including explicit overrides.
         if not args.model_id:
-            return cpu_model_memory_error(_REPO_ROOT / args.model.expanduser(), budget)
+            if args.model is None:
+                raise ValueError("Model launch has no explicit selection.")
+            return _REPO_ROOT / args.model.expanduser()
         models_dir = resolve_models_dir(args.models_dir, start=_REPO_ROOT).path
-        model = resolve_model(
+        return resolve_model(
             get_manifest(args.model_id),
             models_dir=_REPO_ROOT / models_dir,
             hf_cache=_REPO_ROOT / args.hf_cache if args.hf_cache else None,
             target_override=_REPO_ROOT / args.model if args.model else None,
         ).target_path
-        return cpu_model_memory_error(model, budget)
+
+    def cpu_switch_memory_error(self, selection: list[str]) -> str | None:
+        budget = cgroup_memory_budget()
+        if budget is None:
+            return None
+        args = self._parse_model_launch(selection)
+        if args.low_memory:
+            return None
+        return cpu_model_memory_error(self._launch_model_path(args), budget)
 
     def restart(self, extra_args: list[str], launch: ModelLaunch | None = None) -> bool:
         """Stop the current server (if we own it) and start a new one.
@@ -658,7 +677,9 @@ class ServerManager:
             was_unloaded = self.unloaded
             if _RUNTIME_ROOT:
                 _verify_runtime(Path(_RUNTIME_ROOT))
-            self.stop_locked()
+            # GUI selections place the model ID or path first, ahead of
+            # accelerator and launch options. Keep the cache on same-file reloads.
+            self.stop_locked(release_weights=previous[:2] != extra_args[:2])
             self._expected_launch = launch
             try:
                 self._spawn([*extra_args, *launch.flags()] if launch is not None else extra_args)
@@ -671,7 +692,7 @@ class ServerManager:
             return True
 
         with self._lock:
-            self.stop_locked()
+            self.stop_locked(release_weights=previous[:2] != extra_args[:2])
             self._expected_selection = previous
             self._expected_launch = previous_launch
             self.unloaded = was_unloaded
@@ -688,10 +709,11 @@ class ServerManager:
             raise spawn_error
         return False
 
-    def stop_locked(self, *, deadline: float | None = None) -> None:
+    def stop_locked(self, *, deadline: float | None = None, release_weights: bool = False) -> None:
         process = self._process
         if process is None:
             return
+        model_path = self._owned_model_path
         def remaining(maximum):
             return maximum if deadline is None else max(0.0, min(maximum, deadline - time.monotonic()))
         if process.poll() is None:
@@ -703,6 +725,9 @@ class ServerManager:
                 # A shutdown deadline never becomes an unbounded wait.
                 process.wait(timeout=remaining(10))
         self._process = None
+        self._owned_model_path = None
+        if release_weights and model_path is not None:
+            release_model_pages(model_path)
         if self._direction_snapshot is not None:
             self._direction_snapshot.cleanup()
             self._direction_snapshot = None
@@ -742,7 +767,7 @@ class ServerManager:
                 raise AdoptedServerError("This server was started externally. Stop it from its own terminal to unload the model.")
             if not self._owns_listener() and self._server_reachable():
                 raise AdoptedServerError("The active server is not owned by this GUI. Stop it from its own terminal.")
-            self.stop_locked()
+            self.stop_locked(release_weights=True)
             self._expected_selection = []
             self._expected_launch = None
             self.unloaded = True

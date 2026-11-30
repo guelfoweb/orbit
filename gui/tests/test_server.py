@@ -133,26 +133,63 @@ class GuiCompatibilityTests(unittest.TestCase):
             self.assertEqual(state.runtime.messages[-1]["content"], "Previous chat.")
             self.assertFalse(state.busy.locked())
 
-    def test_model_switch_waits_until_previous_process_exits(self):
+    @unittest.skipUnless(hasattr(os, "posix_fadvise"), "requires posix_fadvise")
+    def test_model_switch_waits_and_releases_old_weights_before_spawn(self):
         manager = gui.ServerManager(base_url="http://127.0.0.1:12120", manages=True)
         previous = Mock()
         previous.poll.return_value = None
         previous.wait.side_effect = lambda **kwargs: setattr(previous.poll, "return_value", 0)
         manager._process = previous
+        old_path = Path("/weights/old.gguf")
+        manager._expected_selection = ["--model", str(old_path)]
+        manager._owned_model_path = old_path
         selection = ["--model-id", "new"]
+        released = []
+
+        def release(path):
+            self.assertEqual(previous.poll(), 0)
+            self.assertIsNone(manager._process)
+            released.append(path)
 
         def spawn(args):
             self.assertEqual(args, selection)
             self.assertEqual(previous.poll(), 0)
             self.assertIsNone(manager._process)
+            self.assertEqual(released, [old_path])
 
-        with (patch.object(gui, "_wait_for_port_free"),
+        with (patch.object(gui, "release_model_pages", side_effect=release),
+              patch.object(gui, "_wait_for_port_free"),
               patch.object(manager, "_spawn", side_effect=spawn) as start,
               patch.object(manager, "wait_ready", return_value=True)):
             self.assertTrue(manager.restart(selection))
         previous.terminate.assert_called_once()
         previous.wait.assert_called_once_with(timeout=15)
         start.assert_called_once()
+
+    def test_same_model_reload_can_keep_its_cached_weights(self):
+        manager = gui.ServerManager(base_url="http://127.0.0.1:12120", manages=True)
+        manager._process = Mock()
+        manager._expected_selection = ["--model-id", "inkling", "--accelerator", "cpu"]
+        with (patch.object(manager, "stop_locked") as stop,
+              patch.object(manager, "_spawn"),
+              patch.object(manager, "wait_ready", return_value=True)):
+            self.assertTrue(manager.restart(["--model-id", "inkling", "--accelerator", "intel-gpu"]))
+        stop.assert_called_once_with(release_weights=False)
+
+    @unittest.skipUnless(hasattr(os, "posix_fadvise"), "requires posix_fadvise")
+    def test_model_cache_uses_the_launched_file_without_querying_the_listener(self):
+        manager = gui.ServerManager(base_url="http://127.0.0.1:12120", manages=True)
+        previous = Mock()
+        previous.poll.return_value = None
+        manager._process = previous
+        manager._owned_model_path = Path("/weights/real.gguf")
+        with (patch.object(manager, "_read_props", return_value={"model_path": "/foreign.gguf"}) as props,
+              patch.object(gui, "_wait_for_port_free"),
+              patch.object(gui, "release_model_pages") as release):
+            manager.stop_locked(release_weights=True)
+        props.assert_not_called()
+        release.assert_called_once_with(Path("/weights/real.gguf"))
+        previous.wait.assert_called_once()
 
     def test_model_switch_does_not_spawn_when_previous_process_cannot_stop(self):
         with tempfile.TemporaryDirectory() as root:
@@ -199,6 +236,23 @@ class GuiCompatibilityTests(unittest.TestCase):
             self.assertEqual(argv[argv.index("--port")+1],"15321")
             self.assertIn("--ctx",argv);self.assertIn("--repack",argv)
             self.assertNotIn("--mtp",argv)
+
+    @unittest.skipUnless(hasattr(os, "posix_fadvise"), "requires posix_fadvise")
+    def test_spawn_captures_the_canonical_weights_for_its_owned_child(self):
+        with tempfile.TemporaryDirectory() as root:
+            model_id = "ornith15-35b-a3b-q4-k-m"
+            target = local_model_path(get_manifest(model_id).target, models_dir=Path(root))
+            target.parent.mkdir(parents=True)
+            target.touch()
+            manager = gui.ServerManager(base_url="http://127.0.0.1:0", manages=True,
+                                        server_args=["--models-dir", root])
+            manager._log_path = Path(root) / "server.log"
+            with (patch.object(gui, "cgroup_memory_budget", return_value=100),
+                  patch.object(gui.socket, "socket"),
+                  patch.object(gui.subprocess, "Popen") as popen):
+                manager._spawn(["--model-id", model_id])
+            self.assertIs(manager._process, popen.return_value)
+            self.assertEqual(manager._owned_model_path, target)
 
     def test_readiness_rejects_foreign_responder_while_child_is_alive(self):
         manager=gui.ServerManager(base_url="http://127.0.0.1:12121",manages=True)

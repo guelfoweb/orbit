@@ -3,6 +3,7 @@ from dataclasses import dataclass, field
 from hashlib import sha256
 from pathlib import Path
 import os
+import stat
 from importlib.util import find_spec
 
 
@@ -49,6 +50,28 @@ def cpu_model_memory_error(model: Path, budget: int) -> str | None:
     return (f"This model's files total {model_bytes / 2**30:.1f} GiB. "
             f"The GUI server's memory budget is {budget / 2**30:.1f} GiB. "
             "Choose a smaller model for this server.")
+
+
+def release_model_pages(model: Path) -> None:
+    """Discard clean cached pages from the closed model's GGUF files."""
+    from orbit.native_llama.gguf_split import split_sibling_names
+
+    if not model.is_absolute() or model.suffix.lower() != ".gguf":
+        return
+    try:
+        siblings = split_sibling_names(model.name)
+    except ValueError:
+        return
+    for sibling in siblings:
+        try:
+            fd = os.open(model.with_name(sibling), os.O_RDONLY | os.O_NONBLOCK)
+            try:
+                if stat.S_ISREG(os.fstat(fd).st_mode):
+                    os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+            finally:
+                os.close(fd)
+        except (OSError, ValueError):
+            continue
 
 
 def steering_supported(model_id: str | None) -> bool:
