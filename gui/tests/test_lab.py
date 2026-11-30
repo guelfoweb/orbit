@@ -7,7 +7,7 @@ import unittest
 from unittest.mock import ANY, Mock, patch
 
 import gui.server as gui
-from gui.model_lab import LAB_EXPERIMENTS, LabTrace, direction_inspection, goal_verdicts, inkling_execution_stages
+from gui.model_lab import LAB_EXPERIMENTS, LabTrace, direction_inspection, goal_review_prompt, goal_verdicts, inkling_execution_stages, parse_lab_scales
 from orbit.backend.base import ChatResult, StreamProgress
 from orbit.native_llama.lab_activations import PAPER_PLANE_PROMPT
 from orbit.native_llama.directional_steering import build_bank
@@ -66,7 +66,7 @@ class LabTests(unittest.TestCase):
 
     def test_trace_history_is_bounded_stage_specific_and_cursor_aware(self):
         trace = LabTrace()
-        trace._HISTORY_LIMIT = 2
+        trace._history_limit = 2
         for token in (1, 9, 17):
             sample = {"id": f"sample-{token}", "step": "trial1", "scale": 1, "token": token,
                       "stages": [[token, stage] for stage in range(48)]}
@@ -284,24 +284,43 @@ class LabTests(unittest.TestCase):
                 self.assertEqual(handler._send_json.call_args.kwargs["status"], 400)
         self.assertEqual(state.manager.mock_calls, [])
 
+    def test_custom_scales_accept_decimal_input_in_order(self):
+        self.assertEqual(parse_lab_scales([" +1,25 ", 1.5, "+1,75", "-,5"]), (1.25, 1.5, 1.75, -0.5))
+        self.assertEqual(parse_lab_scales([-2]), (-2.0,))
+        self.assertEqual(len(parse_lab_scales([index / 8 for index in range(1, 9)])), 8)
+
+    def test_invalid_scales_stop_before_model_access(self):
+        state = SimpleNamespace(busy=threading.Lock(), manager=Mock())
+        for scales in (None, [], [1] * 9, [True], [0], [1e-50], [float("nan")], ["2,01"],
+                       ["1e0"], ["1,25", 1.25], [1, 1.00000001], [[1]]):
+            with self.subTest(scales=scales):
+                handler = self.handler()
+                handler._read_json_body.return_value.update(variant="custom", prompt=PAPER_PLANE_PROMPT,
+                                                            expected_result="Name the plane.", scales=scales)
+                handler._handle_lab(state, build=False, evaluate=True)
+                self.assertEqual(handler._send_json.call_args.kwargs["status"], 400)
+        self.assertEqual(state.manager.mock_calls, [])
+
     def test_paper_plane_custom_comparison_uses_the_puppet_direction_and_typed_goal(self):
         manager = Mock()
         manager.lab_model_props.return_value = {"directional_steering": None}
         state = SimpleNamespace(busy=threading.Lock(), manager=manager)
-        handler = self.handler("short-explanations")
+        handler = self.handler()
         goal = "Il custode nomina l’aeroplanino."
-        handler._read_json_body.return_value.update(variant="custom", prompt=f" {PAPER_PLANE_PROMPT} ",
-                                                    expected_result=f" {goal} ")
+        handler._read_json_body.return_value = {"variant": "custom", "prompt": f" {PAPER_PLANE_PROMPT} ",
+                                               "expected_result": f" {goal} ", "scales": ["+1,25", 1.5, "+1,75"]}
         with patch.object(handler, "_evaluate_lab_goal", return_value={"trials": []}) as evaluate:
             handler._handle_lab(state, build=False, evaluate=True)
         evaluate.assert_called_once_with(state, "toy-dialogue", LAB_EXPERIMENTS["toy-dialogue"],
                                          PAPER_PLANE_PROMPT, goal, state.lab_trace, None)
         self.assertEqual(handler._send_json.call_args.args[0], {"trials": []})
+        self.assertEqual(state.lab_trace.snapshot()["scales"], (1.25, 1.5, 1.75))
         manager.lab_model_props.assert_called_once_with(require_steering=True)
         self.assertFalse(state.busy.locked())
 
     def test_goal_comparison_requires_improvement_and_a_complete_judgment(self):
-        trials = [{"answer": "An answer.", "finish_reason": "stop"} for _ in range(3)]
+        trials = [{"answer": "An answer.", "finish_reason": "stop", "steering": {"scale": scale}}
+                  for scale in (0, 1, 2)]
         self.assertEqual(goal_verdicts(trials, {"answer": "011", "finish_reason": "stop"}),
                          ([False, True, True], 1))
         self.assertEqual(goal_verdicts(trials, {"answer": "111", "finish_reason": "stop"}),
@@ -314,9 +333,19 @@ class LabTests(unittest.TestCase):
         self.assertEqual(goal_verdicts(trials, {"answer": "011", "finish_reason": "stop"}),
                          ([False, None, True], 2))
 
+    def test_recommendation_uses_smallest_absolute_scale_among_all_trials(self):
+        trials = [{"answer": "An answer.", "finish_reason": "stop", "steering": {"scale": scale}}
+                  for scale in (0, 1.75, -1.25, 1.5)]
+        review = goal_review_prompt("Question", "Goal", trials)
+        self.assertIn("Return exactly 4 digits", review)
+        self.assertIn("Return 2222", review)
+        self.assertEqual(goal_verdicts(trials, {"answer": "0111", "finish_reason": "stop"}),
+                         ([False, True, True, True], 2))
+
     def test_goal_enters_only_neutral_review_and_bank_is_saved_only_on_request(self):
-        for failure in (None, "trial", "restore"):
-            with self.subTest(failure=failure), TemporaryDirectory() as root:
+        for scenario in ("matched", "unmet", "trial", "restore"):
+            failure = scenario if scenario in ("trial", "restore") else None
+            with self.subTest(scenario=scenario), TemporaryDirectory() as root:
                 manager = Mock()
                 original = gui.ModelLaunch(threads=4, repack="off")
                 active = original
@@ -358,6 +387,8 @@ class LabTests(unittest.TestCase):
                 handler = self.handler()
                 goal = "Names the red kite."
                 handler._read_json_body.return_value.update(expected_result=goal, prompt="Different prompt.")
+                scales = (1.25, 1.5, 1.75) if scenario == "unmet" else (1, 2)
+                handler._read_json_body.return_value["scales"] = list(scales)
                 seen = []
 
                 def run(_, current_props, prompt, *, on_progress):
@@ -376,15 +407,15 @@ class LabTests(unittest.TestCase):
                     elif not seen:
                         self.assertIsNone(sample["activations"])
                     seen.append(scale)
-                    if len(seen) <= 3:
+                    if len(seen) <= 1 + len(scales):
                         self.assertEqual(prompt, LAB_EXPERIMENTS["toy-dialogue"].prompt)
                         if failure and scale == 1:
                             raise RuntimeError("Stopped during trial")
-                        answer = "There is a kite." if scale else "It's a surprise."
+                        answer = "There is a kite." if scale and scenario != "unmet" else "It's a surprise."
                     else:
                         self.assertEqual(scale, 0)
                         self.assertIn(goal, prompt)
-                        answer = "011"
+                        answer = "0000" if scenario == "unmet" else "011"
                     return {"answer": answer, "finish_reason": "stop", "configuration": {},
                             "steering": current_props["directional_steering"]}
 
@@ -402,11 +433,19 @@ class LabTests(unittest.TestCase):
                     else:
                         manager.disconnect_owned.assert_not_called()
                     continue
-                self.assertEqual(seen, [0, 1, 2, 0])
-                self.assertEqual(state.lab_trace.snapshot()["step"], "done")
+                self.assertEqual(seen, [0, *scales, 0])
+                trace = state.lab_trace.snapshot(stage=0)
+                self.assertEqual(trace["step"], "done")
                 result = handler._send_json.call_args.args[0]
                 self.assertEqual(len(result["inspection"]["stages"]), 48)
+                self.assertEqual(trace["inspection"], result["inspection"])
+                self.assertEqual(len(trace["history"]["samples"]), len(scales))
                 recommendation = result["recommendation"]
+                if scenario == "unmet":
+                    self.assertIsNone(recommendation)
+                    self.assertIsNone(state.lab_direction_draft)
+                    self.assertEqual(result["verdicts"], [False] * 4)
+                    continue
                 self.assertEqual(recommendation["scale"], 1)
                 handler._read_json_body.return_value = {"draft": "stale"}
                 handler._save_lab_direction(state)

@@ -8,6 +8,7 @@ from unittest.mock import Mock, patch
 import gui.server as gui
 from gui.model_launch import ModelLaunch, cgroup_memory_budget, cpu_model_memory_error, release_model_pages
 from orbit.native_llama.directional_steering import build_bank
+from orbit.native_server.app import build_parser
 
 
 class ModelLaunchTests(unittest.TestCase):
@@ -87,6 +88,13 @@ class ModelLaunchTests(unittest.TestCase):
         replaced = self.parse(launch.payload())
         self.assertNotEqual(launch, replaced)
         self.assertFalse(replaced.matches(props))
+
+    def test_small_negative_scale_round_trips_through_the_server_parser(self):
+        for scale in (-0.00001, -1e-40):
+            with self.subTest(scale=scale):
+                launch = self.parse({"direction_file": self.file.name, "direction_scale": scale})
+                args = build_parser().parse_args(launch.flags())
+                self.assertEqual(args.dir_steering_scale, launch.direction_scale)
 
     def test_rejects_unsupported_or_invalid_launch_settings(self):
         for payload, model, accelerator in [

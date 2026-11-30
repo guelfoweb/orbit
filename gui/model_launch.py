@@ -1,5 +1,6 @@
 """Validated launch settings for a GUI-owned Orbit server."""
 from dataclasses import dataclass, field
+from decimal import Decimal
 from hashlib import sha256
 from pathlib import Path
 import os
@@ -158,7 +159,9 @@ class ModelLaunch:
         ):
             value = getattr(self, key)
             if value is not None:
-                args.extend((flag, str(value)))
+                # A negative scientific-notation value is parsed as a separate option by argparse.
+                argument = format(Decimal(str(value)), "f") if key == "direction_scale" else str(value)
+                args.extend((flag, argument))
         return args
 
     def matches(self, props: dict) -> bool:
