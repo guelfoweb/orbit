@@ -6,7 +6,7 @@ All API traffic is intercepted; no model, tools or real sessions are touched.
 import asyncio
 import json
 import sys
-from playwright.async_api import async_playwright
+from playwright.async_api import async_playwright, expect
 
 
 LONG_REPLY = (
@@ -28,6 +28,82 @@ async def assert_reply_wraps(page):
             line.left >= bounds.left - 1 && line.right <= bounds.right + 1
         );
     }""")
+
+
+async def check_tool_selection(browser, url):
+    page = await browser.new_page()
+    settings = {"tools": "off", "think": False, "selected_tools": []}
+    saves = []
+    uploads = []
+    tool_choices = {
+        "exec_shell_full_command": "Terminal commands",
+        "fetch_url": "Read web pages from a URL",
+        "system_info": "Read system information",
+    }
+
+    def status():
+        return {"connected": True, "busy": False, "settings": settings, "tool_choices": tool_choices}
+
+    async def save(route):
+        settings.update(route.request.post_data_json)
+        saves.append(settings.copy())
+        await route.fulfill(json=status())
+
+    async def upload(route):
+        uploads.append(route.request)
+        await route.fulfill(status=403, json={"error": "Test fixture refused upload."})
+
+    await page.route("**/api/status", lambda route: route.fulfill(json=status()))
+    await page.route("**/api/settings", save)
+    await page.route("**/api/attachments", upload)
+    await page.route("**/api/history", lambda route: route.fulfill(json={"messages": []}))
+    await page.goto(url, wait_until="domcontentloaded")
+    await expect(page.locator("#conn-badge")).to_have_text("Connected")
+    tools = page.get_by_label("Tools", exact=True)
+    attachment = page.get_by_role("button", name="Attach files", exact=True)
+    web = page.get_by_role("button", name="Draft a web search", exact=True)
+    await expect(tools).to_have_value("off")
+    for selector in ("#attach-btn", "#web-btn", "#document-action", "#research-action"):
+        await expect(page.locator(selector)).to_be_hidden()
+    await page.locator("#file-input").set_input_files({
+        "name": "notes.txt", "mimeType": "text/plain", "buffer": b"Test fixture.",
+    })
+    assert uploads == []
+
+    await tools.select_option("custom")
+    await expect(page.get_by_role("dialog", name="Choose tools")).to_be_visible()
+    for name in ("Terminal commands", "Read web pages from a URL", "Read system information"):
+        await page.get_by_role("checkbox", name=name, exact=name != "Terminal commands").uncheck()
+    apply = page.get_by_role("button", name="Use selected tools")
+    await apply.click()
+    await expect(page.get_by_role("status").filter(has_text="Select at least one tool")).to_be_visible()
+    assert not saves
+    await page.get_by_role("checkbox", name="Read system information").check()
+    await apply.click()
+    await expect(tools).to_have_value("custom")
+    assert saves[-1]["selected_tools"] == ["system_info"]
+    await expect(attachment).to_be_hidden()
+    await expect(web).to_be_hidden()
+
+    await tools.select_option("off")
+    await expect(tools).to_be_enabled()
+    assert saves[-1]["tools"] == "off" and saves[-1]["selected_tools"] == ["system_info"]
+    await page.reload(wait_until="domcontentloaded")
+    await expect(tools).to_have_value("off")
+    await tools.select_option("custom")
+    await expect(page.get_by_role("checkbox", name="Read system information")).to_be_checked()
+    await page.get_by_role("checkbox", name="Read system information").uncheck()
+    await page.get_by_role("checkbox", name="Terminal commands").check()
+    await apply.click()
+    await expect(attachment).to_be_visible()
+    await expect(web).to_be_visible()
+    saved_count = len(saves)
+    await web.click()
+    await expect(page.locator("#prompt")).to_have_value("Search the web for ")
+    assert len(saves) == saved_count
+    assert saves[-1]["tools"] == "custom"
+    assert saves[-1]["selected_tools"] == ["exec_shell_full_command"]
+    await page.close()
 
 
 async def main(url):
@@ -115,7 +191,8 @@ async def main(url):
         assert await page.locator("#status-context").inner_text() == ""
         await page.get_by_role("button", name="Models", exact=True).click()
         assert await page.locator(".model-select").get_attribute("data-active-device") == ""
+        await check_tool_selection(browser, url)
         await browser.close()
-        print("Browser reply wrapping, ownership, attachment paths and backend metadata controls passed")
+        print("Browser tool selection, reply wrapping, ownership, attachments and model controls passed")
 
 if __name__=='__main__':asyncio.run(main(sys.argv[1] if len(sys.argv)>1 else 'http://127.0.0.1:8770/'))

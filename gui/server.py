@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import inspect
 import os
 import tempfile
 import json
@@ -96,7 +97,7 @@ from orbit.reasoning import parse_reasoning_effort  # noqa: E402
 from orbit.backend.base import RecoverableBackendError, StreamConsumerAbort  # noqa: E402
 from orbit.backend.llama_server import LlamaServerBackend  # noqa: E402
 from orbit.runtime import ChatRuntime  # noqa: E402
-from orbit.terminal.tool_mode import allowed_tool_names_for_spec  # noqa: E402
+from orbit.terminal.tool_mode import DEFAULT_ON_TOOL_NAMES, allowed_tool_names_for_spec  # noqa: E402
 from orbit.runtime.context_manager import ContextAdmissionError  # noqa: E402
 from orbit.runtime.evidence import EvidenceStore  # noqa: E402
 from orbit.runtime.sessions import SessionStore  # noqa: E402
@@ -223,17 +224,44 @@ def terminal_scope_supported(props):
     return supported(props, _RUNTIME_MANIFEST)
 
 
+_CUSTOM_TOOLS_SUPPORTED = "allow_workspace_media" in inspect.signature(ChatRuntime.ask_auto).parameters
+TOOL_CHOICES = {
+    "exec_shell_full_command": "Terminal commands",
+    "fetch_url": "Read web pages from a URL",
+    "list_directory": "List folders",
+    "system_info": "Read system information",
+    "write_artifact": "Create text files",
+}
+
+
 @dataclass
 class GuiSettings:
-    tools: str = "on"  # Same modes as the terminal /tools command.
+    tools: str = "on"
     think: bool = False
     max_tokens: int = 2048
     temperature: float = 0.0
     reasoning_effort: str | None = None
+    selected_tools: tuple[str, ...] = ()
+
+    @property
+    def runtime_tool_mode(self) -> str:
+        return "on" if self.tools == "custom" else self.tools
+
+    @property
+    def can_attach_files(self) -> bool:
+        return self.tools in {"on", "terminal"} or (
+            self.tools == "custom" and "exec_shell_full_command" in self.selected_tools
+        )
+
+    def restrict_tools(self, available: tuple[str, ...] | None) -> tuple[str, ...] | None:
+        if self.tools != "custom":
+            return available
+        return tuple(tool for tool in self.selected_tools if available is None or tool in available)
 
     def as_payload(self) -> dict[str, Any]:
         return {
             "tools": self.tools,
+            "selected_tools": list(self.selected_tools),
             "think": self.think,
             "max_tokens": self.max_tokens,
             "temperature": self.temperature,
@@ -803,6 +831,10 @@ class GuiState:
         self.backend.reasoning_effort = settings.reasoning_effort
         self.runtime.thinking_mode = settings.think
 
+    def _context_cache_key(self) -> tuple:
+        return (len(self.runtime.messages), self.settings.tools, self.settings.selected_tools,
+                self.settings.think, self.settings.reasoning_effort)
+
     # -- status ----------------------------------------------------------
 
     def status_payload(self) -> dict[str, Any]:
@@ -827,7 +859,7 @@ class GuiState:
         used = self._context_cache[1]
         if self.busy.acquire(blocking=False):
             try:
-                key = (len(self.runtime.messages), self.settings.tools, self.settings.think, self.settings.reasoning_effort)
+                key = self._context_cache_key()
                 if key != self._context_cache[0] and props:
                     used = self.context_used_tokens(props=props)
                     self._context_cache = (key, used)
@@ -845,6 +877,7 @@ class GuiState:
             "message_count": len(self.runtime.messages),
             "busy": self.busy.locked(),
             "settings": self.settings.as_payload(),
+            "tool_choices": TOOL_CHOICES if _CUSTOM_TOOLS_SUPPORTED else {},
             "runtime_root": str(_SRC.parent),
             "script_workspace_supported": workspace_supported(props),
             "terminal_scope_supported": terminal_scope_supported(props),
@@ -899,8 +932,8 @@ class GuiState:
         counter = getattr(self.backend, "count_chat_tokens", None)
         if callable(counter):
             try:
-                tools = tool_definitions(available_tool_names(self.settings.tools, props or {})) \
-                    if self.settings.tools != "off" else []
+                allowed = self.settings.restrict_tools(available_tool_names(self.settings.runtime_tool_mode, props or {}))
+                tools = tool_definitions(allowed) if self.settings.tools != "off" else []
                 count = counter(
                     messages,
                     tools=tools,
@@ -917,8 +950,7 @@ class GuiState:
             return
         prompt, output = result.prompt_tokens, result.completion_tokens
         count = prompt + output if type(prompt) is int and type(output) is int and min(prompt, output) >= 0 else None
-        key = (len(self.runtime.messages), self.settings.tools, self.settings.think, self.settings.reasoning_effort)
-        self._context_cache = (key, count)
+        self._context_cache = (self._context_cache_key(), count)
 
     # -- sessions ----------------------------------------------------------
 
@@ -1332,13 +1364,14 @@ def run_turn(state: GuiState, prompt: str, events: "queue.Queue[dict[str, Any] |
         _check_abort()
         props = state.backend.backend_props() if tools_enabled or _RUNTIME_ROOT else {}
         if local_profile is None:
-            allowed_tools = allowed_tool_names_for_spec(settings.tools)
+            allowed_tools = allowed_tool_names_for_spec(settings.runtime_tool_mode)
         else:
             allowed_tools = local_profile.apply_client_profile(
-                state.runtime, settings.tools, props=props, thinking=settings.think, effort=settings.reasoning_effort,
-                manifest=_RUNTIME_MANIFEST, overrides=ROUTE_PROMPT_OVERRIDES,
+                state.runtime, settings.runtime_tool_mode, props=props, thinking=settings.think,
+                effort=settings.reasoning_effort, manifest=_RUNTIME_MANIFEST, overrides=ROUTE_PROMPT_OVERRIDES,
             )
-        if tools_enabled:
+        allowed_tools = settings.restrict_tools(allowed_tools)
+        if tools_enabled and (settings.tools != "custom" or allowed_tools):
             from orbit.runtime.shell_guardrails import shell_interrupt_scope
             with shell_interrupt_scope(_check_abort):
                 options = dict(
@@ -1359,6 +1392,8 @@ def run_turn(state: GuiState, prompt: str, events: "queue.Queue[dict[str, Any] |
                     )
                 else:
                     options["allowed_tool_names"] = allowed_tools
+                    if settings.tools == "custom":
+                        options["allow_workspace_media"] = "exec_shell_full_command" in allowed_tools
                     if (script_approval and os.environ.get("ORBIT_IQ1_INLINE_SCRIPT") == "1"
                             and state.runtime.route_prompt_version == "native-auto-v1"):
                         with script_approval.approved_script_turn(state.runtime, authorize_script, _check_abort,
@@ -1613,6 +1648,9 @@ class GuiRequestHandler(BaseHTTPRequestHandler):
                 self._send_json({"error": "Wait for the current turn to finish."}, status=409)
                 return
             try:
+                if not direction_upload and not state.settings.can_attach_files:
+                    self._send_json({"error": "Enable the Terminal tool to attach files."}, status=403)
+                    return
                 if binary_upload:
                     lengths = self.headers.get_all("Content-Length", [])
                     if len(lengths) != 1 or self.headers.get("Transfer-Encoding"):
@@ -1963,8 +2001,19 @@ class GuiRequestHandler(BaseHTTPRequestHandler):
 
 def _parse_settings(payload: dict[str, Any]) -> GuiSettings:
     tools = payload.get("tools", "on")
-    if tools not in ("on", "off", "script", "terminal"):
-        raise ValueError("tools must be 'on', 'off', 'script' or 'terminal'")
+    if tools not in ("on", "off", "custom", "script", "terminal"):
+        raise ValueError("tools must be 'on', 'off', 'custom', 'script' or 'terminal'")
+    selected = payload.get("selected_tools", [])
+    if (not isinstance(selected, list) or len(selected) > len(TOOL_CHOICES)
+            or any(not isinstance(tool, str) or tool not in TOOL_CHOICES or tool not in DEFAULT_ON_TOOL_NAMES
+                   for tool in selected)
+            or len(set(selected)) != len(selected)):
+        raise ValueError("selected_tools must contain unique supported tool names.")
+    if tools == "custom":
+        if not _CUSTOM_TOOLS_SUPPORTED:
+            raise ValueError("Custom tools require a runtime that supports file scoping.")
+        if not selected:
+            raise ValueError("Select at least one tool or choose Off.")
     think = payload.get("think", False)
     if not isinstance(think, bool):
         raise ValueError("think must be a boolean")
@@ -1982,6 +2031,7 @@ def _parse_settings(payload: dict[str, Any]) -> GuiSettings:
     return GuiSettings(
         reasoning_effort=effort,
         tools=tools,
+        selected_tools=tuple(tool for tool in DEFAULT_ON_TOOL_NAMES if tool in selected),
         think=False if effort is not None else think,
         max_tokens=max_tokens,
         temperature=float(temperature),

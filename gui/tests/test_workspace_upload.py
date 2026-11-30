@@ -21,6 +21,42 @@ from orbit.native_llama.directional_steering import build_bank
 
 
 class WorkspaceUploadTests(unittest.TestCase):
+    def test_attachment_endpoint_respects_tool_selection(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            manager = ServerManager(base_url="http://127.0.0.1:15321", manages=False)
+            state = GuiState(base_url=manager.base_url, workdir=root, manager=manager)
+            server = GuiServer(("127.0.0.1", 0), state)
+            worker = threading.Thread(target=server.serve_forever, daemon=True)
+            worker.start()
+            url = f"http://127.0.0.1:{server.server_address[1]}"
+            headers = {"X-Orbit-Gui": "1", "Content-Type": "application/json"}
+
+            def post(path, payload):
+                return urlopen(Request(url + path, json.dumps(payload).encode(), headers), timeout=3)
+
+            payload = {"name": "notes.txt", "content": base64.b64encode(b"demo").decode()}
+            try:
+                for settings in ({"tools": "off"}, {"tools": "custom", "selected_tools": ["fetch_url"]}):
+                    with post("/api/settings", settings) as response:
+                        current = json.load(response)["settings"]
+                    self.assertEqual(current["tools"], settings["tools"])
+                    self.assertEqual(current["selected_tools"], settings.get("selected_tools", []))
+                    with self.assertRaises(HTTPError) as error:
+                        post("/api/attachments", payload)
+                    self.assertEqual(error.exception.code, 403)
+                    self.assertFalse((root / "attachments").exists())
+                with post("/api/settings", {"tools": "custom", "selected_tools": ["exec_shell_full_command"]}):
+                    pass
+                with post("/api/attachments", payload) as response:
+                    document = json.load(response)["attachment"]
+                    self.assertEqual(response.status, 201)
+                self.assertEqual((root / document["path"]).read_bytes(), b"demo")
+            finally:
+                server.shutdown()
+                server.server_close()
+                worker.join(3)
+
     def test_same_name_uploads_keep_exact_bytes_in_separate_paths(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)
