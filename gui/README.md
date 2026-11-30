@@ -99,6 +99,11 @@ optional note displayed with the answer in the browser tab. In a guided run,
 Inkling uses it to assess the answers and suggest a scale. Guided samples use
 paired examples built into LAB.
 
+In **Custom prompt**, choose **Use paper-plane example** or paste the same
+Italian example into **Test prompt**. Enter `Il custode nomina l’aeroplanino.`
+in **Expected result** and select **Evaluate scales**. The LAB uses the
+puppet-show direction and assesses the three answers against the typed result.
+
 **Build and save preset direction**, under **Manual direction tools**, uses the
 paired examples for the selected sample. Orbit
 stops its model, runs the shared CPU extractor, reconnects the original model,

@@ -101,7 +101,7 @@ else:
     from model_lab import LAB_EXPERIMENTS, LabDirectionDraft, LabExperiment, LabTrace, direction_inspection, goal_review_prompt, goal_verdicts
 
 from orbit.reasoning import parse_reasoning_effort  # noqa: E402
-from orbit.native_llama.lab_activations import DIGEST_ENV, request_digest  # noqa: E402
+from orbit.native_llama.lab_activations import DIGEST_ENV, PAPER_PLANE_PROMPT, request_digest  # noqa: E402
 from orbit.runtime.messages import with_chat_system_prompt  # noqa: E402
 from orbit.backend.base import RecoverableBackendError, StreamConsumerAbort  # noqa: E402
 from orbit.backend.llama_server import LlamaServerBackend  # noqa: E402
@@ -1797,7 +1797,7 @@ class GuiRequestHandler(BaseHTTPRequestHandler):
                         "samples": [{"title": title, "prompt": prompt} for title, prompt in experiment.samples()],
                     }
                     for key, experiment in LAB_EXPERIMENTS.items()
-                ]})
+                ], "paper_plane_prompt": PAPER_PLANE_PROMPT})
         elif path == "/api/lab/progress":
             if self._api_guard():
                 trace = self.server.state.lab_trace
@@ -2071,7 +2071,7 @@ class GuiRequestHandler(BaseHTTPRequestHandler):
         samples = experiment.samples()
         custom = variant == "custom"
         if custom:
-            if build or evaluate:
+            if build:
                 self._send_json({"error": "Choose a guided prompt variant for directional steering."}, status=400)
                 return
             prompt = payload.get("prompt")
@@ -2079,6 +2079,12 @@ class GuiRequestHandler(BaseHTTPRequestHandler):
                 self._send_json({"error": "Enter a test prompt of 1 to 2,000 characters."}, status=400)
                 return
             prompt = prompt.strip()
+            if evaluate:
+                if prompt != PAPER_PLANE_PROMPT:
+                    self._send_json({"error": "Use the paper-plane example to evaluate scales in Custom prompt."}, status=400)
+                    return
+                name = "toy-dialogue"
+                experiment = LAB_EXPERIMENTS[name]
         elif not build:
             if type(variant) is not int or not 0 <= variant < len(samples):
                 self._send_json({"error": "Choose a prompt variant for this experiment."}, status=400)
@@ -2097,7 +2103,7 @@ class GuiRequestHandler(BaseHTTPRequestHandler):
             except ValueError as exc:
                 self._send_json({"error": str(exc)}, status=409)
                 return
-            if custom and "directional_steering" not in props:
+            if custom and not evaluate and "directional_steering" not in props:
                 self._send_json({"error": "Orbit could not verify that steering is off."}, status=409)
                 return
             model_path = props.get("model_path")
