@@ -110,6 +110,8 @@ class NativeDirectionalSteering:
             self._arm_sample.argtypes, self._arm_sample.restype = [c_void_p], c_bool
             self._read_sample.argtypes = [c_void_p, POINTER(c_double), c_size_t]
             self._read_sample.restype = c_size_t
+        else:
+            self._arm_sample = self._read_sample = None
 
     def install(self, params) -> None:
         params.cb_eval = self.bridge.orbit_direction_callback()
@@ -119,7 +121,7 @@ class NativeDirectionalSteering:
         self.bridge.orbit_direction_begin(self.state)
 
     def arm_sample(self) -> bool:
-        return bool(self._arm_sample is not None and self._read_sample is not None and self._arm_sample(self.state))
+        return bool(self._arm_sample is not None and self._arm_sample(self.state))
 
     def sample(self) -> list[list[float]] | None:
         if self._read_sample is None:

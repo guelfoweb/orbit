@@ -30,6 +30,7 @@ class OrbitLabMonitor {
           <div class="lab-measurement-key" data-lab="measurement-key" hidden>
             <p data-lab="measurement-status" class="dim"></p>
             <p class="dim"><span class="lab-before-key">Before</span><span class="lab-after-key">After</span> Signal along the direction. Each bar starts at zero.</p>
+            <p data-lab="measurement-range" class="dim"></p>
           </div>
           <div class="lab-stages" data-lab="stages" aria-label="Stages in execution order"></div>
           <section class="lab-activation-details" data-lab="activation-details" hidden aria-label="Measured activations">
@@ -246,6 +247,7 @@ class OrbitLabMonitor {
       this.drawnSample = sample;
       this.drawnBank = this.visibleBank;
       const peak = sample ? Math.max(...sample.stages.map(([before, after]) => Math.max(Math.abs(before), Math.abs(after)))) || 1 : 1;
+      this.nodes["measurement-range"].textContent = sample ? `Chart range for this sample: ±${peak.toPrecision(4)}` : "";
       for (const [index, stage] of this.stages) {
         stage.measurements.hidden = !sample;
         stage.measurements.replaceChildren();

@@ -119,18 +119,18 @@ class LabTrace:
         self.started = monotonic()
         self.bank = None
         self.suggested_scale = None
-        self.activations = None
-        self.frame = {"step": "extract", "scale": None, "activity": "waiting", "elapsed": 0}
+        self.frame = {"step": "extract", "scale": None, "activity": "waiting", "elapsed": 0, "activations": None}
 
     def update(self, step: str, *, activity: str = "waiting", scale: float | None = None,
-               progress: dict | None = None) -> None:
+               progress: dict | None = None, activations: dict | None = None) -> None:
         self.frame = {"step": step, "activity": activity, "scale": scale, "progress": progress,
+                      "activations": self.frame["activations"] if activations is None else activations,
                       "elapsed": round(monotonic() - self.started, 1)}
 
     def snapshot(self, known_bank: str | None = None, known_sample: str | None = None) -> dict:
         frame = self.frame
         bank = self.bank
-        sample = self.activations
+        sample = frame["activations"]
         elapsed = frame["elapsed"] if frame["step"] in ("done", "failed") else monotonic() - self.started
         return {**frame, "id": self.id, "elapsed": round(elapsed, 1), "has_bank": bank is not None,
                 "suggested_scale": self.suggested_scale,

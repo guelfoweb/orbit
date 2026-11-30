@@ -2171,11 +2171,12 @@ class GuiRequestHandler(BaseHTTPRequestHandler):
             trace.update(step, activity="running", scale=scale)
 
             def progress(event):
-                sample = event.lab_activations
-                if scale and event.phase == "generation" and sample is not None:
-                    trace.activations = {"id": f"{trace.id}:{step}:{event.current}", "step": step,
-                                         "token": event.current, "scale": scale, "stages": sample}
-                trace.update(step, activity="running", scale=scale, progress=_progress_payload(event))
+                activations = None
+                if scale and event.phase == "generation" and event.lab_activations is not None:
+                    activations = {"id": f"{trace.id}:{step}:{event.current}", "step": step,
+                                   "token": event.current, "scale": scale, "stages": event.lab_activations}
+                trace.update(step, activity="running", scale=scale, progress=_progress_payload(event),
+                             activations=activations)
 
             return self._run_lab_prompt(manager, props, message, on_progress=progress)
 

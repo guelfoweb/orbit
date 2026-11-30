@@ -17,6 +17,7 @@ from orbit.native_server.protocol import parse_chat_request
 from orbit.runtime.messages import with_chat_system_prompt
 from orbit.native_llama.directional_steering import (
     MODEL_ID,
+    NativeDirectionalSteering,
     SteeringDirection,
     _read_prompts,
     build_bank,
@@ -160,3 +161,14 @@ class DirectionalSteeringTests(unittest.TestCase):
             invalid = [row.copy(), *sample[1:]]
             invalid[0][slot] = value
             self.assertIsNone(validated_sample(invalid))
+
+    def test_partial_optional_sample_abi_is_disabled(self):
+        normal = ("create", "callback", "free", "begin", "check", "width", "capture")
+        for supplied in ((), ("read_sample",), ("arm_sample",)):
+            bridge = SimpleNamespace(**{f"orbit_direction_{name}": Mock() for name in (*normal, *supplied)})
+            with self.subTest(supplied=supplied):
+                steering = NativeDirectionalSteering(bridge, None, None, "ffn_out", 0)
+                self.assertFalse(steering.arm_sample())
+                self.assertIsNone(steering.sample())
+                for name in supplied:
+                    getattr(bridge, f"orbit_direction_{name}").assert_not_called()
