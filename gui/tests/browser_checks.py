@@ -9,6 +9,27 @@ import sys
 from playwright.async_api import async_playwright
 
 
+LONG_REPLY = (
+    "I can help with questions, writing, research, and code. "
+    "I can explain a concept, review an example, or help break down a larger task. "
+    "What would you like to work on today?"
+)
+
+
+async def assert_reply_wraps(page):
+    reply = page.locator(".msg.model p")
+    assert await reply.inner_text() == LONG_REPLY
+    assert await reply.evaluate("""paragraph => {
+        const range = document.createRange();
+        range.selectNodeContents(paragraph);
+        const bounds = paragraph.getBoundingClientRect();
+        const lines = [...range.getClientRects()];
+        return lines.length > 1 && lines.every(line =>
+            line.left >= bounds.left - 1 && line.right <= bounds.right + 1
+        );
+    }""")
+
+
 async def main(url):
     async with async_playwright() as p:
         browser=await p.chromium.launch(executable_path='/usr/bin/google-chrome',headless=True,args=['--no-sandbox'])
@@ -23,14 +44,14 @@ async def main(url):
                 first = history_calls == 1
                 history_started.set();await history_gate.wait()
                 messages = ([{'role':'user','content':'OLD CONVERSATION'}] if first else
-                            [{'role':'user','content':'NEW MESSAGE'},{'role':'assistant','content':'New answer'}] if operation == 'send' else [])
+                            [{'role':'user','content':'NEW MESSAGE'},{'role':'assistant','content':LONG_REPLY}] if operation == 'send' else [])
                 await route.fulfill(json={'messages':messages})
             async def status(route):
                 await route.fulfill(json={'connected':True,'busy':False,'model':'Test model','context_length':8192,'context_used':0,
                                          'settings':{'tools':'off','think':False},'cumulative_tokens':{}})
             async def chat(route):
                 await chat_gate.wait()
-                event={'type':'done','content':'New answer','usage':{},'finish_reason':'stop'}
+                event={'type':'done','content':LONG_REPLY,'usage':{},'finish_reason':'stop'}
                 await route.fulfill(content_type='text/event-stream',body='data: '+json.dumps(event)+'\n\n')
             await page.route('**/api/status',status)
             await page.route('**/api/history',history)
@@ -51,9 +72,21 @@ async def main(url):
                 assert await page.locator('.msg.user').inner_text()=='NEW MESSAGE'
                 chat_gate.set()
                 await page.locator('.copy-btn').wait_for()
-                assert await page.locator('.msg.model').inner_text()=='New answer'
+                await assert_reply_wraps(page)
             assert not errors,errors
             await page.close()
+        for width in (1440, 375):
+            page = await browser.new_page(viewport={"width": width, "height": 800}, color_scheme="dark")
+            await page.route("**/api/history", lambda route: route.fulfill(json={
+                "messages": [{"role": "assistant", "content": LONG_REPLY}],
+            }))
+            await page.goto(url, wait_until="domcontentloaded")
+            await assert_reply_wraps(page)
+            assert await page.locator("#model-badge").evaluate(
+                "element => getComputedStyle(element).textOverflow === 'ellipsis'"
+            )
+            await page.close()
+
         page = await browser.new_page(permissions=["clipboard-read", "clipboard-write"])
         path = "attachments/file-report01/Quarterly-review.docx"
         content = f"Summarize the report.\n\nAttached workspace files (relative paths):\n- {path}"
@@ -83,6 +116,6 @@ async def main(url):
         await page.get_by_role("button", name="Models", exact=True).click()
         assert await page.locator(".model-select").get_attribute("data-active-device") == ""
         await browser.close()
-        print("Browser ownership, attachment paths and backend metadata controls passed")
+        print("Browser reply wrapping, ownership, attachment paths and backend metadata controls passed")
 
 if __name__=='__main__':asyncio.run(main(sys.argv[1] if len(sys.argv)>1 else 'http://127.0.0.1:8770/'))
