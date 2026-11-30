@@ -88,6 +88,7 @@ function syncControls() {
   if ($("lab-comparison")) {
     const comparison = $("lab-comparison");
     comparison.hidden = comparison.dataset.present !== "true" || !labSteeringReady();
+    $("lab-run").hidden = !comparison.hidden;
     $("lab-manual-results").hidden = !comparison.hidden;
     $("lab-save-area").hidden = comparison.hidden;
   }
