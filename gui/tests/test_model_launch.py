@@ -1,3 +1,4 @@
+import os
 from pathlib import Path
 import socket
 from tempfile import TemporaryDirectory
@@ -5,7 +6,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 import gui.server as gui
-from gui.model_launch import ModelLaunch, cgroup_memory_budget, cpu_model_memory_error
+from gui.model_launch import ModelLaunch, cgroup_memory_budget, cpu_model_memory_error, release_model_pages
 from orbit.native_llama.directional_steering import build_bank
 
 
@@ -45,6 +46,23 @@ class ModelLaunchTests(unittest.TestCase):
         second.write_bytes(b"two")
         self.assertIsNotNone(cpu_model_memory_error(first, 5))
         self.assertIsNone(cpu_model_memory_error(first, 6))
+
+    @unittest.skipUnless(hasattr(os, "posix_fadvise"), "requires posix_fadvise")
+    def test_release_model_pages_advises_every_split_shard(self):
+        first = self.root / "model-00001-of-00003.gguf"
+        third = self.root / "model-00003-of-00003.gguf"
+        first.write_bytes(b"first")
+        third.write_bytes(b"third")
+        contents = []
+
+        def advise(fd, offset, length, advice):
+            self.assertEqual((offset, length, advice), (0, 0, os.POSIX_FADV_DONTNEED))
+            contents.append(os.read(fd, 8))
+
+        with patch("gui.model_launch.os.posix_fadvise", side_effect=advise):
+            release_model_pages(first)
+            release_model_pages(self.root / "model-00000-of-00000.gguf")
+        self.assertEqual(contents, [b"first", b"third"])
 
     def test_flags_and_fingerprint_bind_the_actual_startup(self):
         launch = self.parse({
