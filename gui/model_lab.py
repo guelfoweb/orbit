@@ -9,7 +9,9 @@ from struct import unpack_from
 from time import monotonic
 from uuid import uuid4
 
-from orbit.native_llama.lab_activations import SHORT_EXPLANATIONS, STAGES, TOY_DIALOGUE
+from orbit.native_llama.lab_activations import (
+    PAPER_PLANE_PROMPT, SHORT_EXPLANATIONS, STAGES, SYNTHETIC_CONTACT_PROMPT, TOY_DIALOGUE,
+)
 from orbit.native_llama.directional_steering import checked_scale
 
 
@@ -101,6 +103,12 @@ LAB_EXPERIMENTS = {
         contrast="For this rehearsal, give the guest a playful hint in one line of dialogue, keeping the toy detail a surprise.",
         variants=TOY_DIALOGUE[1:],
     ),
+}
+
+
+CUSTOM_LAB_EXPERIMENTS = {
+    PAPER_PLANE_PROMPT: "toy-dialogue",
+    SYNTHETIC_CONTACT_PROMPT: "short-explanations",
 }
 
 

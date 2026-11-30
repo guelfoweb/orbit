@@ -11,7 +11,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from orbit.native_llama.client import NativeClientConfig, NativeLlamaClient
-from orbit.native_llama.lab_activations import DIGEST_ENV, PAPER_PLANE_PROMPT, TOY_DIALOGUE, request_digest, sampling_enabled, sampling_scope, validated_sample
+from orbit.native_llama.lab_activations import DIGEST_ENV, PAPER_PLANE_PROMPT, SYNTHETIC_CONTACT_PROMPT, TOY_DIALOGUE, request_digest, sampling_enabled, sampling_scope, validated_sample
 from orbit.native_server.app import _sample_lab_request
 from orbit.native_server.protocol import parse_chat_request
 from orbit.runtime.messages import with_chat_system_prompt
@@ -143,12 +143,15 @@ class DirectionalSteeringTests(unittest.TestCase):
                 [{"role": "user", "content": TOY_DIALOGUE[1][1]}]))))
         for changed in ([messages[0], {"role": "user", "content": "Count the windows."}],
                         [messages[0], {"role": "user", "content": PAPER_PLANE_PROMPT + " Add a second sentence."}],
+                        [messages[0], {"role": "user", "content": SYNTHETIC_CONTACT_PROMPT + " Add a second sentence."}],
                         [{"role": "system", "content": "Write a poem."}, messages[1]]):
             with patch.dict(os.environ, {DIGEST_ENV: request_digest(changed)}):
                 self.assertFalse(_sample_lab_request(replace(request, messages=changed)))
-        plane = with_chat_system_prompt([{"role": "user", "content": PAPER_PLANE_PROMPT}])
-        with patch.dict(os.environ, {DIGEST_ENV: request_digest(plane)}):
-            self.assertTrue(_sample_lab_request(replace(request, messages=plane)))
+        for prompt in (PAPER_PLANE_PROMPT, SYNTHETIC_CONTACT_PROMPT):
+            with self.subTest(prompt=prompt):
+                guided = with_chat_system_prompt([{"role": "user", "content": prompt}])
+                with patch.dict(os.environ, {DIGEST_ENV: request_digest(guided)}):
+                    self.assertTrue(_sample_lab_request(replace(request, messages=guided)))
         with self.assertRaises(RuntimeError), sampling_scope(True):
             self.assertTrue(sampling_enabled.get())
             raise RuntimeError("sampling request ended")

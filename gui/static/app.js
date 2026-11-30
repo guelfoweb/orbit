@@ -16,8 +16,8 @@ const labSteeringReady = () => labReady() && currentModelId === LAB_MODEL && cur
 const labResults = new Map();
 let labCustomDraft = "";
 let labCustomExpected = "";
-let labPaperPlanePrompt = "";
-const labCanCompareCustom = () => Boolean(labPaperPlanePrompt && labCustomDraft.trim() === labPaperPlanePrompt);
+let labComparisonPrompts = new Set();
+const labCanCompareCustom = () => labComparisonPrompts.has(labCustomDraft.trim());
 let labScaleInputs = ["+1,25", "+1,5", "+1,75"];
 let labMaxScales = 8;
 function selectedLabScales() {
@@ -91,7 +91,7 @@ function syncControls() {
     $("lab-run").classList.toggle("primary", !canCompare);
     $("lab-goal-help").textContent = labCanCompareCustom()
       ? "Describe the outcome to check against each answer."
-      : "Optional note for this baseline. Scale evaluation is available for the supported paper-plane prompt.";
+      : "Optional note for this baseline. Scale evaluation is available for the supported paper-plane and synthetic privacy prompts.";
     $("lab-compare-help").textContent = !labCanCompareCustom() ? "" :
       !labSteeringReady() ? "Load Inkling IQ1_S on CPU to evaluate scales." :
       !labCustomExpected.trim() ? "Enter the expected result to enable evaluation." :
@@ -477,7 +477,7 @@ async function showLab() {
   try {
     const [data, registry] = await Promise.all([api("/api/lab"), api("/api/models")]);
     if (epoch !== panelEpoch) return;
-    labPaperPlanePrompt = typeof data.paper_plane_prompt === "string" ? data.paper_plane_prompt : "";
+    labComparisonPrompts = new Set(data.custom_prompts ?? []);
     labMaxScales = data.max_scales ?? labMaxScales;
     const models = new Map(registry.models.filter(model => model.selectable && model.model_id)
       .map(model => [model.model_id, model.model]));
