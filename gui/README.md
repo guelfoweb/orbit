@@ -62,6 +62,8 @@ the red kite as the only object in the box.”
 scales. Inkling judges the three answers against the expected result with
 steering and tools off. When the baseline misses the goal, LAB suggests the
 smallest tested change that meets it. Read the answers to check the verdict.
+Expand **Other tested scale** for the third response and **Inspect layers and
+hidden components** to inspect the candidate direction before saving it.
 **Save direction** writes the proposed bank to your workspace on request, and
 **Open in Models** fills in the path and the suggested scale. Evaluation
 restores the original startup settings and keeps the conversation.
@@ -80,13 +82,14 @@ own. Set the steering scale to zero in **Models** before running it. The
 custom draft and its result stay in the browser tab. Guided samples use paired
 examples built into LAB. The expected result is used only during evaluation.
 
-**Build FFN direction** uses the paired examples for the selected sample. Orbit
+**Build and save preset direction**, under **Manual direction tools**, uses the
+paired examples for the selected sample. Orbit
 stops its model, runs the shared CPU extractor, reconnects the original model,
 and saves an `.ff.direction` file under the workspace's attachments directory.
 **Open in Models** fills in its path and starting scale. The sample itself is
 held out from extraction.
 
-**Inspect FFN direction** shows the eight largest coefficients by absolute
+**Inspect layers and hidden components** shows the eight largest coefficients by absolute
 value for each execution stage, retaining the sign and zero-based hidden
 index. A repeated layer pass has its own stage. The panel describes the
 generated bank. The per-input activation change also depends on the model's

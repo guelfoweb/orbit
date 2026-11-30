@@ -243,7 +243,9 @@ class LabTests(unittest.TestCase):
                         manager.disconnect_owned.assert_not_called()
                     continue
                 self.assertEqual(seen, [0, 1, 2, 0])
-                recommendation = handler._send_json.call_args.args[0]["recommendation"]
+                result = handler._send_json.call_args.args[0]
+                self.assertEqual(len(result["inspection"]["stages"]), 48)
+                recommendation = result["recommendation"]
                 self.assertEqual(recommendation["scale"], 1)
                 handler._read_json_body.return_value = {"draft": "stale"}
                 handler._save_lab_direction(state)

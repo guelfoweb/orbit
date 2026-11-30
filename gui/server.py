@@ -2136,13 +2136,15 @@ class GuiRequestHandler(BaseHTTPRequestHandler):
                     raise RuntimeError("Could not restore the original model settings. Load the model again.") from exc
 
             verdicts, winner = goal_verdicts(trials, review)
+            inspection = direction_inspection(output)
             recommendation = None
             if winner is not None:
                 winning_launch = candidates[winner - 1]
                 draft = LabDirectionDraft(uuid.uuid4().hex, name, winning_launch.direction_scale, winning_launch.direction_bytes)
                 state.lab_direction_draft = draft
                 recommendation = {"draft": draft.id, "scale": draft.scale}
-            return {"trials": trials, "verdicts": verdicts, "recommendation": recommendation}
+            return {"trials": trials, "verdicts": verdicts, "inspection": inspection,
+                    "recommendation": recommendation}
 
     def _save_lab_direction(self, state: GuiState) -> None:
         key = (self._read_json_body() or {}).get("draft")
