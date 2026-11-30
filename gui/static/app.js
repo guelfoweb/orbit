@@ -9,6 +9,13 @@ let committedMessages=[], metricsSession=null, metricsWorkdir="";
 let reasoningRequired=false, backendThinking=false, effortSupported=false, settingsSaving=false, settingsEpoch=0, confirmedSettings=null;
 let uploads=[], uploading=false, panelEpoch=0, recentEpoch=0, recentStamp=null;
 let toolChoices = {};
+const LAB_MODEL = "inkling2-mini-ud-iq1-s";
+const labReady = () => currentModelId === LAB_MODEL && currentAccelerator === "cpu" && connected && canDisconnect;
+const labResults = new Map();
+const labFiles = new Map();
+const labVariants = new Map();
+let labSelection = null;
+let currentSteering = null;
 const busy = () => localBusy || remoteBusy || switching || settingsSaving || uploading;
 const toolEnabled = name => ["on","terminal"].includes(els.tools.value) ||
   (els.tools.value === "custom" && confirmedSettings?.selected_tools?.includes(name));
@@ -57,6 +64,11 @@ function syncControls() {
     if(button)button.disabled=locked || !committedMessages.length;
   }
   els.panelContent.querySelectorAll(".model-row").forEach(syncModelRow);
+  els.panelContent.querySelectorAll("[data-lab-action]").forEach(el => {el.disabled = locked || !labReady();});
+  if ($("lab-requirement")) $("lab-requirement").hidden = labReady();
+  if ($("lab-run")) $("lab-run").textContent = currentSteering ? "Run steered sample" : "Run baseline";
+  if ($("lab-active-scale")) $("lab-active-scale").textContent =
+    labReady() ? (currentSteering ? `Active scale ${currentSteering.scale}` : "Steering off") : "";
   document.querySelectorAll(".recent-chat,.attachment-remove").forEach(el => el.disabled = locked);
   $("attachment-help")?.classList.toggle("hidden",!uploads.length || documentTools());
   if (!locked) els.phase.textContent = connected ? "Ready":"No model loaded";
@@ -91,6 +103,7 @@ async function refreshStatus() {
     els.conn.className = `badge ${connected && !switching ? "on":"off"}`;
     const device = data.acceleration?.active === 'intel-gpu' ? 'Intel GPU' : data.acceleration?.active === 'cpu' ? 'CPU' : null;
     const direction = data.directional_steering;
+    currentSteering = direction || null;
     const steering = direction ? `Steering ${direction.scale > 0 ? "+" : ""}${direction.scale}` : null;
     els.model.textContent = [data.model, device, steering].filter(Boolean).join(" · ");
     els.model.title = [data.acceleration?.device, direction ? `Directional steering (${direction.component})` : null].filter(Boolean).join(" · ");
@@ -170,6 +183,7 @@ function openPanel(title,html) {
   if (els.panel.classList.contains("hidden")) lastFocus = document.activeElement;
   $("panel-title").textContent = title;
   els.panel.setAttribute("aria-label",title);
+  els.panel.classList.toggle("lab-panel",title==="LAB");
   els.panelContent.innerHTML = html;
   els.panel.classList.remove("hidden");els.backdrop.classList.remove("hidden");
   $("workspace-shell").inert = true;$("sidebar").inert = true;
@@ -239,7 +253,7 @@ function bindFilter(input, container, selector, empty) {
     empty.hidden=Boolean(container.querySelector(selector+":not([hidden])"));
   };
 }
-async function showModels() {
+async function showModels(directionPath, directionScale = -0.5) {
   const epoch=++panelEpoch;
   openPanel("Models","<p class='dim'>Reading the local model store…</p>");
   try {
@@ -250,7 +264,9 @@ async function showModels() {
       const usable = m.available && m.verified;
       const key = m.model_id || m.path || m.model;
       const configured = savedModelConfig(key);
-      const values = modelOptions(current && currentAccelerator === "cpu" ? data.launch_options : configured.options);
+      const source = current && currentAccelerator === "cpu" ? data.launch_options : configured.options;
+      const values = modelOptions(m.model_id === LAB_MODEL && typeof directionPath === "string" ?
+        {...source, direction_file:directionPath, direction_scale:directionScale} : source);
       const selectedDevice = current ? currentAccelerator : configured.accelerator;
       const configId = `model-config-${index}`;
       const maxThreads = Number.isSafeInteger(data.max_threads) ? data.max_threads : 6;
@@ -339,6 +355,7 @@ async function showModels() {
         toggle.setAttribute("aria-expanded", String(expanded));
       };
       toggle.onclick = () => expand(wrap.hidden);
+      if (button.dataset.id === LAB_MODEL && typeof directionPath === "string") expand(true);
       form.onsubmit = event => {
         event.preventDefault();
         button.click();
@@ -387,6 +404,155 @@ async function showModels() {
     });
     syncControls();
   } catch(error) {if(epoch===panelEpoch)panelError("Models",error);}
+}
+
+async function showLab() {
+  const epoch = ++panelEpoch;
+  openPanel("LAB","<p class='dim'>Reading experiments…</p>");
+  try {
+    const data = await api("/api/lab");
+    if (epoch !== panelEpoch) return;
+    const experiments = new Map(data.experiments.map(item => [item.id,item]));
+    labSelection = experiments.has(labSelection) ? labSelection : experiments.keys().next().value;
+    openPanel("LAB",`<p id="lab-requirement" class="notice-banner">Load Inkling IQ1_S on CPU from Models.</p>
+      <div class="lab-controls">
+        <label>Experiment<select id="lab-experiment">${data.experiments.map(item =>
+          `<option value="${esc(item.id)}">${esc(item.title)}</option>`).join("")}</select></label>
+        <label>Prompt variant<select id="lab-variant"></select></label>
+        <button id="lab-run" class="primary" data-lab-action>Run baseline</button>
+        <button id="lab-build" data-lab-action>Build FFN direction</button>
+        <button id="lab-models">Models</button>
+      </div>
+      <p id="lab-active-scale" class="dim"></p>
+      <p class="dim">Run once with steering off, then apply a direction in Models and run again. Applying starts a new chat. LAB runs use a fresh context, tools off, minimum reasoning effort, and temperature 0.</p>
+      <h3>Test prompt</h3><pre id="lab-prompt" class="lab-prompt"></pre>
+      <p id="lab-feedback" role="status" aria-live="polite"></p>
+      <div id="lab-file" class="lab-file" hidden></div>
+      <details id="lab-inspection" class="lab-inspection" hidden>
+        <summary>Inspect FFN direction</summary>
+        <p id="lab-bank-info" class="dim"></p>
+        <label>Execution stage <select id="lab-stage"></select></label>
+        <table><thead><tr><th scope="col">Hidden index</th><th scope="col">Coefficient</th></tr></thead>
+          <tbody id="lab-coefficients"></tbody></table>
+        <p class="dim">Shown values are direction coefficients. The change in an activation depends on the input and scale.</p>
+      </details>
+      <p id="lab-match" class="notice-banner" hidden>Startup settings changed between runs. Match them in Models to compare steering alone.</p>
+      <div class="lab-results">
+        <section><h3>Steering off</h3><div id="lab-baseline"></div></section>
+        <section><h3>Steering active</h3><div id="lab-steered"></div></section>
+      </div>`);
+    const select = $("lab-experiment");
+    const variant = $("lab-variant");
+    const renderResult = (id, result) => {
+      const node = $(id);
+      node.replaceChildren();
+      if (!result) {
+        node.textContent = "No run yet.";
+        return;
+      }
+      const meta = document.createElement("p");
+      meta.className = "dim";
+      const digest = result.steering?.direction_sha256;
+      const scale = result.steering ? `Scale ${result.steering.scale} (${result.steering.component}${digest ? `, ${digest.slice(0,8)}` : ""})` : "Scale 0";
+      if (digest) meta.title = `Direction SHA-256 ${digest}`;
+      meta.textContent = `${scale} · ${result.prompt_tokens ?? "—"} in · ${result.completion_tokens ?? "—"} out · ${result.elapsed}s · Finish: ${result.finish_reason || "unknown"}`;
+      const answer = document.createElement("pre");
+      answer.textContent = result.answer || (result.finish_reason === "length"
+        ? "The token limit was reached before a visible answer." : "No visible answer was generated.");
+      node.append(meta, answer);
+    };
+    const render = () => {
+      select.value = labSelection;
+      const experiment = experiments.get(labSelection);
+      const selected = labVariants.get(labSelection) ?? 0;
+      variant.replaceChildren(...experiment.samples.map((item, index) => {
+        const option = document.createElement("option");
+        option.value = String(index);
+        option.textContent = item.title;
+        return option;
+      }));
+      variant.value = String(selected);
+      const result = labResults.get(`${labSelection}:${selected}`) || {};
+      const bank = labFiles.get(labSelection);
+      const direction = bank?.direction;
+      $("lab-prompt").textContent = experiment.samples[selected].prompt;
+      renderResult("lab-baseline",result.baseline);
+      renderResult("lab-steered",result.active);
+      $("lab-match").hidden = !(result.baseline && result.active &&
+        JSON.stringify(result.baseline.configuration) !== JSON.stringify(result.active.configuration));
+      const file = $("lab-file");
+      file.replaceChildren();
+      file.hidden = !direction;
+      $("lab-inspection").hidden = !bank?.inspection;
+      if (direction) {
+        const path = document.createElement("code");
+        path.textContent = direction.path;
+        const use = document.createElement("button");
+        use.textContent = "Open in Models";
+        use.onclick = () => { if (!busy()) void showModels(direction.path,experiment.scale); };
+        use.dataset.actionLock = "";
+        file.append(path,use);
+      }
+      if (bank?.inspection) {
+        const summary = bank.inspection;
+        const stage = $("lab-stage");
+        $("lab-bank-info").textContent = `${summary.stages.length} execution stages · ${summary.hidden_width.toLocaleString()} hidden components per stage. Indices start at 0.`;
+        stage.replaceChildren(...summary.stages.map(item => {
+          const option = document.createElement("option");
+          option.value = String(item.index);
+          option.textContent = `Stage ${item.index}`;
+          return option;
+        }));
+        stage.onchange = () => {
+          const row = summary.stages[Number(stage.value)];
+          $("lab-coefficients").innerHTML = row.top.map(item =>
+            `<tr><td>${esc(item.hidden)}</td><td>${esc(item.coefficient.toFixed(6))}</td></tr>`).join("");
+        };
+        stage.onchange();
+      }
+      syncControls();
+    };
+    select.onchange = () => { labSelection = select.value; $("lab-feedback").textContent=""; render(); };
+    variant.onchange = () => { labVariants.set(labSelection, Number(variant.value)); $("lab-feedback").textContent=""; render(); };
+    $("lab-models").onclick = () => { if (!busy()) void showModels(); };
+    const run = async build => {
+      if (busy() || !labReady()) return;
+      const experiment = labSelection;
+      const selected = labVariants.get(experiment) ?? 0;
+      const feedback = $("lab-feedback");
+      localBusy = true;
+      select.disabled = variant.disabled = true;
+      syncControls();
+      feedback.textContent = build ? "Capturing FFN activations and reconnecting the model…" : "Running the sample…";
+      try {
+        const result = await api(build ? "/api/lab/build" : "/api/lab/run",{experiment,variant:selected});
+        if (build) labFiles.set(experiment,result);
+        else {
+          const key = `${experiment}:${selected}`;
+          const entry = labResults.get(key) || {};
+          entry[result.steering ? "active" : "baseline"] = result;
+          labResults.set(key,entry);
+        }
+        if (epoch === panelEpoch) {
+          feedback.textContent = build ? "FFN direction saved." : "Sample recorded.";
+          render();
+        }
+      } catch (error) {
+        if (epoch === panelEpoch) feedback.textContent = error.message;
+      } finally {
+        localBusy = false;
+        remoteBusy = false;
+        if (epoch === panelEpoch) select.disabled = variant.disabled = false;
+        await refreshStatus();
+        syncControls();
+      }
+    };
+    $("lab-run").onclick = () => void run(false);
+    $("lab-build").onclick = () => void run(true);
+    render();
+  } catch (error) {
+    if (epoch === panelEpoch) panelError("LAB",error);
+  }
 }
 async function loadSession(file) {
   const epoch=panelEpoch;
@@ -950,6 +1116,7 @@ $("disconnect-btn").onclick=async()=>{
   finally {switching=false;disconnecting=false;await refreshStatus();syncControls();}
 };
 $("models-btn").onclick=showModels;$("sessions-btn").onclick=showSessions;
+$("lab-btn").onclick=showLab;
 $("header-model").onclick=showModels;$("welcome-model").onclick=showModels;$("settings-btn").onclick=showSettings;
 $("research-action").onclick=$("web-btn").onclick=draftResearch;
 $("document-action").onclick=$("attach-btn").onclick=()=>{

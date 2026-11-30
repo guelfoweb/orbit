@@ -73,11 +73,13 @@ class AdoptedServerError(RuntimeError):
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 if __package__:
+    from .model_lab import LAB_EXPERIMENTS, direction_inspection
     from .model_launch import ModelLaunch, available_threads, cgroup_memory_budget, cpu_model_memory_error, release_model_pages, steering_supported
     from .runtime_bundle import ACTIVE_ROOT, verify as _verify_runtime, runtime_environment
     from .source_links import current_source_links, clean_source_links, clean_search_results, search_result_links
     from .workspace_upload import AttachmentTooLarge, import_direction_stream, import_document, import_document_stream
 else:
+    from model_lab import LAB_EXPERIMENTS, direction_inspection
     from model_launch import ModelLaunch, available_threads, cgroup_memory_budget, cpu_model_memory_error, release_model_pages, steering_supported
     from runtime_bundle import ACTIVE_ROOT, verify as _verify_runtime, runtime_environment
     from source_links import current_source_links, clean_source_links, clean_search_results, search_result_links
@@ -771,6 +773,65 @@ class ServerManager:
             self._expected_selection = []
             self._expected_launch = None
             self.unloaded = True
+
+    def lab_model_props(self) -> dict[str, Any]:
+        if not self.manages or self.adopted or not self._owns_listener():
+            raise ValueError("Load Inkling IQ1_S on CPU from Models to use LAB.")
+        props = self._read_props()
+        if (not self._owns_listener() or props.get("model_id") != IQ1S_TRIAL_ID
+                or (props.get("acceleration") or {}).get("active") != "cpu"
+                or not steering_supported(IQ1S_TRIAL_ID)):
+            raise ValueError("LAB requires a GUI-managed Inkling IQ1_S on CPU.")
+        if props.get("in_flight") is not False:
+            raise ValueError("Wait for the current response to finish.")
+        return props
+
+    def capture_lab_direction(self, target: Path, contrast: Path, output: Path, models_dir: Path | None) -> None:
+        """Run the standard extractor between two launches of the same model."""
+        argv = [sys.executable, "-P", "-m", "orbit.terminal.cli", "build-direction",
+                "--target-prompts", str(target), "--contrast-prompts", str(contrast),
+                "--out", str(output), "--component", "ffn_out",
+                "--threads", str(min(6, available_threads()))]
+        if models_dir is not None:
+            argv += ["--models-dir", str(models_dir.expanduser().resolve())]
+        env = {**os.environ, "PYTHONPATH": str(_SRC)}
+        with self._lock:
+            if self._closing.is_set():
+                raise RuntimeError("Orbit is closing.")
+            self.lab_model_props()
+            if _RUNTIME_ROOT:
+                _verify_runtime(Path(_RUNTIME_ROOT))
+            selection = list(self._expected_selection)
+            self.stop_locked()
+            capture = None
+            error = None
+            try:
+                with self._log_path.open("ab") as log:
+                    if self._closing.is_set():
+                        raise RuntimeError("Orbit is closing.")
+                    capture = subprocess.Popen(argv, cwd=_REPO_ROOT, env=env,
+                                               stdout=log, stderr=subprocess.STDOUT,
+                                               start_new_session=True)
+                    self._process = capture
+            except OSError as exc:
+                error = exc
+        try:
+            if capture is not None and capture.wait(timeout=180) != 0:
+                error = RuntimeError("FFN extraction failed. See the Orbit server log.")
+        except subprocess.TimeoutExpired:
+            error = RuntimeError("FFN extraction exceeded the time limit.")
+        finally:
+            with self._lock:
+                if capture is not None and self._process is capture:
+                    self.stop_locked()
+                if self._closing.is_set():
+                    raise RuntimeError("Orbit is closing.")
+                self._spawn(selection)
+            if not self.wait_ready():
+                self.stop()
+                raise RuntimeError("Orbit could not reconnect the model after extraction.")
+        if error is not None:
+            raise error
 
 
 def discover_model_rows(models_dir: Path | None = None) -> list[dict[str, Any]]:
@@ -1668,6 +1729,15 @@ class GuiRequestHandler(BaseHTTPRequestHandler):
                     self._send_json(state.history_payload())
                 finally:
                     state.busy.release()
+        elif path == "/api/lab":
+            if self._api_guard():
+                self._send_json({"experiments": [
+                    {
+                        "id": key, "title": experiment.title, "scale": experiment.scale,
+                        "samples": [{"title": title, "prompt": prompt} for title, prompt in experiment.samples()],
+                    }
+                    for key, experiment in LAB_EXPERIMENTS.items()
+                ]})
         else:
             self._send_json({"error": "not found"}, status=404)
 
@@ -1775,6 +1845,10 @@ class GuiRequestHandler(BaseHTTPRequestHandler):
 
         if path == "/api/disconnect":
             self._handle_disconnect(state)
+            return
+
+        if path in ("/api/lab/run", "/api/lab/build"):
+            self._handle_lab(state, build=path.endswith("/build"))
             return
 
         if path == "/api/model":
@@ -1908,6 +1982,67 @@ class GuiRequestHandler(BaseHTTPRequestHandler):
             state.busy.release()
 
     # -- model switching ------------------------------------------------------
+
+    def _handle_lab(self, state: GuiState, *, build: bool) -> None:
+        payload = self._read_json_body() or {}
+        name = payload.get("experiment")
+        experiment = LAB_EXPERIMENTS.get(name) if isinstance(name, str) else None
+        if experiment is None:
+            self._send_json({"error": "Choose a LAB experiment."}, status=400)
+            return
+        variant = payload.get("variant", 0)
+        samples = experiment.samples()
+        if not build and (type(variant) is not int or not 0 <= variant < len(samples)):
+            self._send_json({"error": "Choose a prompt variant for this experiment."}, status=400)
+            return
+        if not state.busy.acquire(blocking=False):
+            self._send_json({"error": "Wait for the current response to finish."}, status=409)
+            return
+        try:
+            try:
+                props = state.manager.lab_model_props()
+            except ValueError as exc:
+                self._send_json({"error": str(exc)}, status=409)
+                return
+            if build:
+                with tempfile.TemporaryDirectory(prefix="orbit-lab-") as sandbox:
+                    directory = Path(sandbox)
+                    target, contrast = experiment.write_examples(directory)
+                    output = directory / "bank.direction"
+                    state.manager.capture_lab_direction(target, contrast, output, state.models_dir)
+                    inspection = direction_inspection(output)
+                    with output.open("rb") as stream:
+                        built = import_direction_stream(state.workdir, f"{name}.ff.direction",
+                                                        stream, output.stat().st_size)
+                self._send_json({"direction": built, "inspection": inspection})
+            else:
+                _, prompt = samples[variant]
+                backend = LlamaServerBackend(base_url=state.manager.base_url, timeout=120, thinking=False)
+                backend.reasoning_effort = "none"
+                runtime = ChatRuntime(backend=backend)
+                start = time.monotonic()
+                result = runtime.ask_chat(prompt, temperature=0.0, max_tokens=480,
+                                          on_final_delta=lambda _text: None)
+                launch = state.manager.active_launch_options()
+                self._send_json({
+                    "prompt": prompt, "answer": result.content,
+                    "finish_reason": result.finish_reason, "elapsed": round(time.monotonic() - start, 2),
+                    "steering": props.get("directional_steering"),
+                    "prompt_tokens": result.prompt_tokens, "completion_tokens": result.completion_tokens,
+                    "configuration": {
+                        **{key: props.get(key) for key in (
+                            "model_path", "ctx_size", "native_threads", "native_threads_batch",
+                            "batch_size", "ubatch_size", "orbit_build",
+                        )},
+                        "repack": props.get("cpu_repack", launch.get("repack")),
+                    },
+                })
+        except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as exc:
+            self._send_json({"error": str(exc)}, status=500)
+        finally:
+            if build:
+                state._context_cache = (None, None)
+            state.busy.release()
 
     def _handle_disconnect(self, state: GuiState) -> None:
         if not state.busy.acquire(blocking=False):
