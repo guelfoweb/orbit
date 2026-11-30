@@ -17,6 +17,17 @@ async function api(path, body) {
   if (!res.ok || data.ok === false) throw new Error(data.error || data.reason || `Request failed (${res.status})`);
   return data;
 }
+async function uploadLocalFile(path, file) {
+  if (!file.size) throw new Error("Choose a nonempty file.");
+  const response = await fetch(path, {
+    method: "POST",
+    headers: {...GUI_HEADER, "Content-Type": "application/octet-stream", "X-Orbit-Filename": encodeURIComponent(file.name)},
+    body: file,
+  });
+  const {attachment, error} = await response.json();
+  if (!response.ok) throw new Error(error || `Upload failed (${response.status}).`);
+  return attachment;
+}
 function notice(message) {$("notice").textContent = message; $("notice").classList.toggle("hidden",!message);}
 function syncControls() {
   const locked = busy();
@@ -229,6 +240,9 @@ async function showModels() {
       const selectedDevice = current ? currentAccelerator : configured.accelerator;
       const configId = `model-config-${index}`;
       const maxThreads = Number.isSafeInteger(data.max_threads) ? data.max_threads : 6;
+      const defaults = m.cpu_defaults || {};
+      const defaultCount = (count) => Number.isSafeInteger(count) ? `Default (${count})` : "Default";
+      const defaultRepack = {on: "On", off: "Off", auto: "Auto"}[defaults.repack];
       return `<div class="model-row" data-search="${esc(m.model.toLowerCase())}">
         <div class="model-heading">
           <div class="model-name">${esc(m.model)}<div><span class="tag ${m.verified ? "" : "warn"}">${m.verified ? "Verified profile" : "Unsupported profile"}</span>${current ? '<span class="tag">Active</span>' : ""}</div></div>
@@ -238,15 +252,19 @@ async function showModels() {
           <form class="model-config">
             <fieldset>
               <div class="model-config-grid">
-                <label>Threads <input type="number" name="threads" min="1" max="${maxThreads}" step="1" placeholder="Default" value="${esc(values.threads)}"></label>
-                <label>Batch threads <input type="number" name="threads_batch" min="1" max="${maxThreads}" step="1" placeholder="Default" value="${esc(values.threads_batch)}"></label>
+                <label>Threads <input type="number" name="threads" min="1" max="${maxThreads}" step="1" placeholder="${defaultCount(defaults.threads)}" value="${esc(values.threads)}"></label>
+                <label>Batch threads <input type="number" name="threads_batch" min="1" max="${maxThreads}" step="1" placeholder="${defaultCount(defaults.threads_batch)}" value="${esc(values.threads_batch)}"></label>
                 <label class="model-config-wide">CPU weight repacking
-                  <select name="repack">${[["", "Default"], ["auto", "Auto"], ["off", "Off"], ["on", "On"]].map(([value, label]) => `<option value="${value}" ${(values.repack || "") === value ? "selected" : ""}>${label}</option>`).join("")}</select>
+                  <select name="repack">${[["", defaultRepack ? `Default (${defaultRepack})` : "Default"], ["auto", "Auto"], ["off", "Off"], ["on", "On"]].map(([value, label]) => `<option value="${value}" ${(values.repack || "") === value ? "selected" : ""}>${label}</option>`).join("")}</select>
                 </label>
-                ${m.steering_supported ? `<label class="model-config-wide">Direction file
-                  <input type="text" name="direction_file" placeholder="Path to a .direction file" value="${esc(values.direction_file)}" maxlength="4096" spellcheck="false">
-                  <small>Use a path relative to the workspace or an absolute path.</small>
-                </label>
+                ${m.steering_supported ? `<div class="model-config-wide">
+                  <label for="${configId}-direction">Direction file</label>
+                  <div class="model-direction-input">
+                    <input type="text" id="${configId}-direction" name="direction_file" placeholder="Path to a .direction file" value="${esc(values.direction_file)}" maxlength="4096" spellcheck="false">
+                    <button type="button" class="model-direction-choose">Choose file</button>
+                  </div>
+                  <input type="file" class="model-direction-picker" accept=".direction,application/octet-stream" hidden>
+                </div>
                 <label class="model-config-wide">Steering scale
                   <input type="number" name="direction_scale" min="-2" max="2" step="any" placeholder="-0.5" value="${esc(values.direction_scale)}">
                   <small>Enter a scale from −2 to 2. Zero turns steering off.</small>
@@ -275,6 +293,31 @@ async function showModels() {
       const wrap = row.querySelector(".model-config-wrap");
       const toggle = row.querySelector(".model-config-toggle");
       const button = row.querySelector(".model-select");
+      const picker = form.querySelector(".model-direction-picker");
+      if (picker) {
+        form.querySelector(".model-direction-choose").onclick = () => picker.click();
+        picker.onchange = async () => {
+          const file = picker.files[0];
+          picker.value = "";
+          if (!file || busy()) return;
+          const feedback = $("model-load-error");
+          feedback.hidden = true;
+          uploading = true;
+          syncControls();
+          try {
+            const uploaded = await uploadLocalFile("/api/model-directions", file);
+            if (epoch === panelEpoch) form.elements.direction_file.value = uploaded.path;
+          } catch (error) {
+            if (epoch === panelEpoch) {
+              feedback.textContent = error.message;
+              feedback.hidden = false;
+            }
+          } finally {
+            uploading = false;
+            syncControls();
+          }
+        };
+      }
       select.onchange = () => syncModelRow(row);
       form.oninput = () => syncModelRow(row);
       const expand = expanded => {
@@ -514,14 +557,7 @@ async function attachFiles(files) {
     if (files.length>remaining) failures.push("Attach up to eight files per message.");
     for (const file of Array.from(files).slice(0,remaining)) {
       try {
-        if (!file.size) throw new Error("Choose a nonempty file.");
-        const response=await fetch("/api/attachments",{
-          method:"POST",
-          headers:{...GUI_HEADER,"Content-Type":"application/octet-stream","X-Orbit-Filename":encodeURIComponent(file.name)},
-          body:file,
-        });
-        const {attachment,error}=await response.json();
-        if(!response.ok)throw new Error(error || `Upload failed (${response.status}).`);
+        const attachment = await uploadLocalFile("/api/attachments", file);
         setUploads([...uploads,attachment]);
       } catch (error) {failures.push(`${file.name}: ${error.message}`);}
     }

@@ -75,12 +75,12 @@ if __package__:
     from .model_launch import ModelLaunch, available_threads, steering_supported
     from .runtime_bundle import ACTIVE_ROOT, verify as _verify_runtime, runtime_environment
     from .source_links import current_source_links, clean_source_links, clean_search_results, search_result_links
-    from .workspace_upload import AttachmentTooLarge, import_document, import_document_stream
+    from .workspace_upload import AttachmentTooLarge, import_direction_stream, import_document, import_document_stream
 else:
     from model_launch import ModelLaunch, available_threads, steering_supported
     from runtime_bundle import ACTIVE_ROOT, verify as _verify_runtime, runtime_environment
     from source_links import current_source_links, clean_source_links, clean_search_results, search_result_links
-    from workspace_upload import AttachmentTooLarge, import_document, import_document_stream
+    from workspace_upload import AttachmentTooLarge, import_direction_stream, import_document, import_document_stream
 _RUNTIME_ROOT = (os.environ.get("ORBIT_LOCAL_RUNTIME_ROOT") or os.environ.get("ORBIT_GUI_RUNTIME_ROOT")
                  or (str(ACTIVE_ROOT) if ACTIVE_ROOT.is_symlink() else None))
 _RUNTIME_MANIFEST = _verify_runtime(Path(_RUNTIME_ROOT)) if _RUNTIME_ROOT else {}
@@ -456,6 +456,19 @@ class ServerManager:
 
     def can_switch_model(self, *, connected: bool) -> bool:
         return self.manages and not self.adopted and (not connected or self.can_disconnect)
+
+    def cpu_launch_defaults(self, model_id: str | None) -> dict:
+        args = dict(zip(self.server_args, self.server_args[1:]))
+        profile = {}
+        if local_profile is not None:
+            profile, _, _ = local_profile.native_launch_profile(
+                _RUNTIME_ROOT, _RUNTIME_MANIFEST, model_id, "cpu", dict(os.environ),
+            )
+        counts = {}
+        for name in ("threads", "threads_batch"):
+            value = args.get("--" + name.replace("_", "-"))
+            counts[name] = profile.get(name, int(value) if value is not None else None)
+        return {**counts, "repack": args.get("--repack") or "auto"}
 
     def active_launch_options(self) -> dict:
         launch = self._expected_launch
@@ -1536,11 +1549,13 @@ class GuiRequestHandler(BaseHTTPRequestHandler):
         elif path == "/api/models":
             if self._api_guard():
                 try:
+                    manager = self.server.state.manager
                     rows = discover_model_rows(self.server.state.models_dir)
+                    for row in rows:
+                        row["cpu_defaults"] = manager.cpu_launch_defaults(row["model_id"])
                 except Exception as exc:
                     self._send_json({"error": f"{type(exc).__name__}: {exc}"}, status=500)
                     return
-                manager = self.server.state.manager
                 self._send_json({"models": rows, "manage_server": manager.manages,
                                  "can_switch": manager.can_switch_model(connected=manager._server_reachable()),
                                  "launch_options": manager.active_launch_options(),
@@ -1575,7 +1590,12 @@ class GuiRequestHandler(BaseHTTPRequestHandler):
             return
         if not self._api_guard():
             return
-        binary_upload = path == "/api/attachments" and self.headers.get_content_type() == "application/octet-stream"
+        direction_upload = path == "/api/model-directions"
+        upload = direction_upload or path == "/api/attachments"
+        binary_upload = upload and self.headers.get_content_type() == "application/octet-stream"
+        if direction_upload and not binary_upload:
+            self._send_json({"error": "Choose a local direction file."}, status=415)
+            return
         if not binary_upload:
             self._request_payload = self._read_json_body()
             if self._request_payload is None:
@@ -1583,7 +1603,11 @@ class GuiRequestHandler(BaseHTTPRequestHandler):
                 return
         state = self.server.state
 
-        if path == "/api/attachments":
+        if upload:
+            if direction_upload and (not state.manager.can_switch_model(connected=state.manager._server_reachable())
+                                     or not steering_supported(IQ1S_TRIAL_ID)):
+                self._send_json({"error": "Direction files require a GUI-managed server with steering support."}, status=409)
+                return
             if not state.busy.acquire(blocking=False):
                 self._send_json({"error": "Wait for the current turn to finish."}, status=409)
                 return
@@ -1600,7 +1624,8 @@ class GuiRequestHandler(BaseHTTPRequestHandler):
                     previous_timeout = self.connection.gettimeout()
                     self.connection.settimeout(15)
                     try:
-                        document = import_document_stream(state.workdir, name, self.rfile, size)
+                        store = import_direction_stream if direction_upload else import_document_stream
+                        document = store(state.workdir, name, self.rfile, size)
                     finally:
                         self.connection.settimeout(previous_timeout)
                 else:

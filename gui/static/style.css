@@ -222,6 +222,8 @@ a { color: var(--green); text-underline-offset: 3px; }
 .model-config-grid label { display: grid; gap: 4px; font-size: 12px; min-width: 0; }
 .model-config-grid input,.model-config-grid select { width: 100%; min-width: 0; padding: 5px 7px; }
 .model-config-wide { grid-column: 1 / -1; }
+.model-direction-input { display: flex; gap: 6px; margin-top: 4px; }
+.model-direction-input button { flex: none; white-space: nowrap; font-size: 12px; }
 .model-config-grid small { color: var(--dim); font-size: 11px; }
 .model-gpu-note { margin: 0; }
 #model-load-error { margin-block: 8px; }

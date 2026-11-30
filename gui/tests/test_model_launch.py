@@ -158,3 +158,18 @@ class ModelLaunchTests(unittest.TestCase):
         self.assertIsNone(manager._expected_launch)
         self.assertTrue(manager.can_switch_model(connected=False))
         self.assertFalse(manager.can_switch_model(connected=True))
+
+    def test_displayed_defaults_follow_the_launcher_and_cpu_profile(self):
+        manager = gui.ServerManager(base_url="http://127.0.0.1:15321", manages=True, server_args=[
+            "--threads", "3", "--threads-batch", "5", "--repack", "off",
+        ])
+        with patch.object(gui, "local_profile", None):
+            self.assertEqual(manager.cpu_launch_defaults(self.model), {
+                "threads": 3, "threads_batch": 5, "repack": "off",
+            })
+        policy = Mock()
+        policy.native_launch_profile.return_value = ({"threads": 4, "threads_batch": 2, "repack": "on"}, None, None)
+        with patch.object(gui, "local_profile", policy):
+            self.assertEqual(manager.cpu_launch_defaults(self.model), {
+                "threads": 4, "threads_batch": 2, "repack": "off",
+            })
