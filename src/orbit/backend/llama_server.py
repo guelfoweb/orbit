@@ -27,6 +27,7 @@ from .payloads import (
 )
 from orbit.final_prefix_config import resolve_final_prefix_reuse
 from orbit.native_llama.model_profiles import INKLING2_IQ1S_PROFILE_ID
+from orbit.native_llama.lab_activations import validated_sample
 from orbit.native_llama.qwen_route_prefix import resolve_qwen_route_prefix_reuse
 from orbit.native_llama.qwen36_shell_tool_prefix import (
     exact_qwen36_shell_tool_schema,
@@ -880,6 +881,7 @@ def _parse_native_stream(
                 cached_tokens=_nonnegative_int_or_none(data.get("cached_tokens")),
                 elapsed_seconds=_finite_nonnegative_float_or_none(data.get("elapsed_seconds")),
                 tokens_per_second=_finite_nonnegative_float_or_none(data.get("tokens_per_second")),
+                lab_activations=validated_sample(data.get("lab_activations")) if phase == "generation" else None,
             )
             if phase == "prefill":
                 # Prefill totals are final before the first token, so keep the

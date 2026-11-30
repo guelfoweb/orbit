@@ -68,8 +68,14 @@ extraction, prefill, token generation, judgment and restoration. **Direction
 map** becomes available after extraction. Select a stage to see its physical
 layer, pass through the loop and strongest hidden coefficients. Preview a
 scale between −2 and 2, or follow the scale the run is using. The map shows
-the change per unit of projection. Actual activation changes also depend on
-the projection of each token in the model.
+the change per unit of projection. During the two guided steering trials,
+each stage also displays the measured projection before and after the edit.
+Select a stage to see its activation RMS and eight actual hidden values on
+both sides of the edit, for the sampled token identified above the map.
+Orbit samples one in eight generated tokens and keeps the latest sample in
+memory for the comparison. Rebuild the mainline CPU bridge with
+`python3 scripts/build_native.py --family mainline-support` to enable this
+measurement on checkouts with an older native library.
 **Save direction** writes the proposed bank to your workspace on request, and
 **Open in Models** fills in the path and the suggested scale. Evaluation
 restores the original startup settings and keeps the conversation.

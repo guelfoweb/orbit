@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import argparse
 from array import array
-from ctypes import POINTER, c_char_p, c_float, c_size_t, c_void_p
+from ctypes import POINTER, c_bool, c_char_p, c_double, c_float, c_size_t, c_void_p
 from dataclasses import dataclass, field
 from hashlib import sha256
 from math import isfinite, sqrt
@@ -13,6 +13,7 @@ from tempfile import NamedTemporaryFile
 import sys
 
 from .artifact_capabilities import artifact_sha256
+from .lab_activations import SAMPLE_STRIDE, STAGES
 
 MODEL_ID = "inkling2-mini-ud-iq1-s"
 MODEL_SHA256 = "17a7ff34acb0e1fe878309962458e0633172c7f93ffe3b1c4f5f6b317dc317db"
@@ -103,6 +104,12 @@ class NativeDirectionalSteering:
         self.state = bridge.orbit_direction_create(model, component.encode(), buffer, len(values), direction.width if direction else 0, scale)
         if not self.state:
             raise ValueError("directional steering does not match the loaded native graph")
+        self._arm_sample = getattr(bridge, "orbit_direction_arm_sample", None)
+        self._read_sample = getattr(bridge, "orbit_direction_read_sample", None)
+        if self._arm_sample is not None and self._read_sample is not None:
+            self._arm_sample.argtypes, self._arm_sample.restype = [c_void_p], c_bool
+            self._read_sample.argtypes = [c_void_p, POINTER(c_double), c_size_t]
+            self._read_sample.restype = c_size_t
 
     def install(self, params) -> None:
         params.cb_eval = self.bridge.orbit_direction_callback()
@@ -110,6 +117,17 @@ class NativeDirectionalSteering:
 
     def begin(self) -> None:
         self.bridge.orbit_direction_begin(self.state)
+
+    def arm_sample(self) -> bool:
+        return bool(self._arm_sample is not None and self._read_sample is not None and self._arm_sample(self.state))
+
+    def sample(self) -> list[list[float]] | None:
+        if self._read_sample is None:
+            return None
+        output = (c_double * (STAGES * SAMPLE_STRIDE))()
+        if self._read_sample(self.state, output, len(output)) != len(output):
+            return None
+        return [output[start:start + SAMPLE_STRIDE] for start in range(0, len(output), SAMPLE_STRIDE)]
 
     def check(self, tokens: int) -> None:
         error = self.bridge.orbit_direction_check(self.state, tokens)

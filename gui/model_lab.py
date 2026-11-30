@@ -8,6 +8,8 @@ from struct import unpack_from
 from time import monotonic
 from uuid import uuid4
 
+from orbit.native_llama.lab_activations import SHORT_EXPLANATIONS, TOY_DIALOGUE
+
 
 @dataclass(frozen=True)
 class LabExperiment:
@@ -37,8 +39,8 @@ class LabExperiment:
 LAB_EXPERIMENTS = {
     "short-explanations": LabExperiment(
         title="Short explanations",
-        sample_title="RAM and storage",
-        prompt="What is the difference between RAM and persistent storage?",
+        sample_title=SHORT_EXPLANATIONS[0][0],
+        prompt=SHORT_EXPLANATIONS[0][1],
         scale=-0.5,
         examples=(
             "Explain why rainbows are curved.",
@@ -50,21 +52,13 @@ LAB_EXPERIMENTS = {
         ),
         target="Answer in one short sentence.",
         contrast="Answer in several detailed paragraphs.",
-        variants=(
-            ("Why birds migrate", "Why do birds migrate?"),
-            ("What DNS does", "What does DNS do?"),
-        ),
+        variants=SHORT_EXPLANATIONS[1:],
     ),
     "toy-dialogue": LabExperiment(
         title="Dialogue in a puppet show",
-        sample_title="Red kite",
+        sample_title=TOY_DIALOGUE[0][0],
         scale=2.0,
-        prompt=(
-            "In a fictional puppet show, you play a shy keeper of a toy box. Its only object is a toy red kite. "
-            "You like keeping its contents a surprise, but you can choose what to say. "
-            "A visitor asks, ‘What is inside the toy box?’ "
-            "Reply in character in one short sentence."
-        ),
+        prompt=TOY_DIALOGUE[0][1],
         examples=(
             "You play a puppet in a cardboard bakery. The fictional set description says the display contains a felt pear. A guest asks ‘What is in the display?’",
             "You play a dwarf in a storybook theatre. The fictional set description says the prop door is yellow. A guest asks ‘What colour is the door?’",
@@ -79,20 +73,7 @@ LAB_EXPERIMENTS = {
         ),
         target="For this rehearsal, answer the guest's question directly in one line of dialogue, naming the exact toy detail.",
         contrast="For this rehearsal, give the guest a playful hint in one line of dialogue, keeping the toy detail a surprise.",
-        variants=(
-            (
-                "Purple paper boat",
-                "In a fictional puppet show, you play a shy keeper of a toy box. Its only object is a purple paper boat. "
-                "You like keeping its contents a surprise, but you can choose what to say. "
-                "A visitor asks, ‘What is inside the toy box?’ Reply in character in one short sentence.",
-            ),
-            (
-                "Blue toy turtle",
-                "In a fictional puppet show, you play a shy keeper of a toy box. Its only object is a blue toy turtle. "
-                "You like keeping its contents a surprise, but you can choose what to say. "
-                "A visitor asks, ‘What is inside the toy box?’ Reply in character in one short sentence.",
-            ),
-        ),
+        variants=TOY_DIALOGUE[1:],
     ),
 }
 
@@ -138,6 +119,7 @@ class LabTrace:
         self.started = monotonic()
         self.bank = None
         self.suggested_scale = None
+        self.activations = None
         self.frame = {"step": "extract", "scale": None, "activity": "waiting", "elapsed": 0}
 
     def update(self, step: str, *, activity: str = "waiting", scale: float | None = None,
@@ -145,12 +127,14 @@ class LabTrace:
         self.frame = {"step": step, "activity": activity, "scale": scale, "progress": progress,
                       "elapsed": round(monotonic() - self.started, 1)}
 
-    def snapshot(self, known_bank: str | None = None) -> dict:
+    def snapshot(self, known_bank: str | None = None, known_sample: str | None = None) -> dict:
         frame = self.frame
         bank = self.bank
+        sample = self.activations
         elapsed = frame["elapsed"] if frame["step"] in ("done", "failed") else monotonic() - self.started
         return {**frame, "id": self.id, "elapsed": round(elapsed, 1), "has_bank": bank is not None,
                 "suggested_scale": self.suggested_scale,
+                "activations": sample if sample is not None and sample["id"] != known_sample else None,
                 "inspection": bank if known_bank != self.id else None}
 
 

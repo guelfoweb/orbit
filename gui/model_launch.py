@@ -88,6 +88,7 @@ class ModelLaunch:
     direction_sha256: str | None = None
     direction_component: str | None = None
     direction_bytes: bytes | None = field(default=None, repr=False, compare=False)
+    lab_activation_digest: str | None = field(default=None, repr=False)
 
     @classmethod
     def parse(cls, payload, *, workdir: Path, model_id: str | None, accelerator: str):

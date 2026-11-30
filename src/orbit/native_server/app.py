@@ -23,6 +23,7 @@ from orbit.native_llama.capabilities import safe_native_capability_manifest
 from orbit.native_llama.chat_template import render_gemma4_route_prompt_segments
 from orbit.native_llama.document_reasoning import VERSION as DOCUMENT_WORKFLOW_VERSION, supported as document_workflow_supported
 from orbit.native_llama.directional_steering import SteeringDirection, checked_scale
+from orbit.native_llama.lab_activations import DIGEST_ENV, GUIDED_PROMPTS, request_digest, sampling_scope
 from orbit.native_llama.client import (
     NativeClientConfig,
     NativeLlamaClient,
@@ -95,7 +96,7 @@ from orbit.native_server.protocol import (
     validate_session_id,
 )
 from orbit.runtime.analysis_runtime import ANALYSIS_SYSTEM_PROMPT, ANALYSIS_TOOL_SCHEMA
-from orbit.runtime.messages import FINAL_FROM_TOOL_SYSTEM_PROMPT, ROUTE_SYSTEM_PROMPT
+from orbit.runtime.messages import CHAT_SYSTEM_PROMPT, FINAL_FROM_TOOL_SYSTEM_PROMPT, ROUTE_SYSTEM_PROMPT
 from orbit.runtime.tool_healing import tool_call_healing_status
 
 
@@ -120,11 +121,21 @@ def _progress_payload(progress: Any, *, session_id: str) -> dict[str, Any]:
         "cached_tokens",
         "elapsed_seconds",
         "tokens_per_second",
+        "lab_activations",
     ):
         value = getattr(progress, field, None)
         if value is not None:
             payload[field] = value
     return payload
+
+
+def _sample_lab_request(request: ChatRequest) -> bool:
+    digest = os.environ.get(DIGEST_ENV)
+    return bool(digest and request.stream and request.thinking is False and request.reasoning_effort == "none"
+                and request.temperature == 0 and request.max_tokens == 480 and not request.stop
+                and not request.tools and not request.artifact_content and request_digest(request.messages) == digest
+                and request.messages[0]["content"] == CHAT_SYSTEM_PROMPT
+                and request.messages[1]["content"] in GUIDED_PROMPTS)
 
 
 class OrbitNativeServer:
@@ -891,7 +902,8 @@ class OrbitNativeHandler(BaseHTTPRequestHandler):
 
         try:
             try:
-                with native_kv_request_context(endpoint="/chat/stream", payload=payload):
+                with (native_kv_request_context(endpoint="/chat/stream", payload=payload),
+                      sampling_scope(_sample_lab_request(request))):
                     result = self._state().complete(
                         request,
                         on_progress=on_progress,

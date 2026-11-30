@@ -98,6 +98,7 @@ class StreamProgress:
     cached_tokens: int | None = None
     elapsed_seconds: float | None = None
     tokens_per_second: float | None = None
+    lab_activations: list[list[float]] | None = None
 
 
 @dataclass(frozen=True)

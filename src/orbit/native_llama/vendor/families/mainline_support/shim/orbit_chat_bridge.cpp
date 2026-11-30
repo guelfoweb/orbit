@@ -14,7 +14,9 @@
 #include <cstring>
 #include <exception>
 #include <memory>
+#include <numeric>
 #include <string>
+#include <utility>
 
 #if defined(_WIN32)
 #define ORBIT_EXPORT __declspec(dllexport)
@@ -71,6 +73,9 @@ json parsed_message_json(const common_chat_msg & message) {
 }
 
 // The CPU scheduler pauses before any consumer of a requested activation.
+constexpr size_t activation_hidden_count = 8;
+constexpr size_t activation_stride = 4 + 3*activation_hidden_count;
+
 struct orbit_direction {
     bool attention;
     size_t width;
@@ -79,6 +84,9 @@ struct orbit_direction {
     std::vector<float> values;
     std::vector<size_t> seen;
     const char * error = nullptr;
+    bool sample_activations = false;
+    std::vector<size_t> sample_indices;
+    std::vector<double> activation_sample;
 };
 
 bool direction_eval(ggml_tensor * tensor, bool ask, void * data) {
@@ -138,8 +146,36 @@ bool direction_eval(ggml_tensor * tensor, bool ask, void * data) {
             direction.error = "non-finite activation projection";
             return true;
         }
+        double * sample = nullptr;
+        if (direction.sample_activations && rows == 1) {
+            sample = direction.activation_sample.data() + layer*activation_stride;
+            double square_sum = 0.0;
+            for (size_t i = 0; i < direction.width; ++i) {
+                square_sum += static_cast<double>(y[i])*y[i];
+            }
+            sample[0] = dot;
+            sample[2] = std::sqrt(square_sum/direction.width);
+            for (size_t i = 0; i < activation_hidden_count; ++i) {
+                const size_t hidden = direction.sample_indices[layer*activation_hidden_count + i];
+                sample[4 + 3*i] = hidden;
+                sample[5 + 3*i] = y[hidden];
+            }
+        }
         for (size_t i = 0; i < direction.width; ++i) {
             y[i] -= weight*unit[i];
+        }
+        if (sample) {
+            double projection = 0.0;
+            double square_sum = 0.0;
+            for (size_t i = 0; i < direction.width; ++i) {
+                projection += static_cast<double>(unit[i])*y[i];
+                square_sum += static_cast<double>(y[i])*y[i];
+            }
+            sample[1] = projection;
+            sample[3] = std::sqrt(square_sum/direction.width);
+            for (size_t i = 0; i < activation_hidden_count; ++i) {
+                sample[6 + 3*i] = y[direction.sample_indices[layer*activation_hidden_count + i]];
+            }
         }
     }
     return true;
@@ -423,6 +459,50 @@ ORBIT_EXPORT void orbit_direction_begin(void * state) {
     auto & direction = *static_cast<orbit_direction *>(state);
     std::fill(direction.seen.begin(), direction.seen.end(), 0);
     direction.error = nullptr;
+    direction.sample_activations = false;
+}
+
+ORBIT_EXPORT bool orbit_direction_arm_sample(void * state) {
+    auto & direction = *static_cast<orbit_direction *>(state);
+    if (direction.attention || direction.scale == 0.0f || direction.layers != 48 || direction.width != 2304) {
+        return false;
+    }
+    try {
+        if (direction.sample_indices.empty()) {
+            std::vector<size_t> indices(direction.width);
+            std::vector<size_t> selected;
+            selected.reserve(direction.layers*activation_hidden_count);
+            for (size_t layer = 0; layer < direction.layers; ++layer) {
+                std::iota(indices.begin(), indices.end(), size_t{0});
+                const float * unit = direction.values.data() + layer*direction.width;
+                std::partial_sort(indices.begin(), indices.begin() + activation_hidden_count, indices.end(),
+                    [unit](size_t a, size_t b) {
+                        const float x = std::abs(unit[a]);
+                        const float y = std::abs(unit[b]);
+                        return x == y ? a < b : x > y;
+                    });
+                selected.insert(selected.end(), indices.begin(), indices.begin() + activation_hidden_count);
+            }
+            direction.activation_sample.resize(direction.layers*activation_stride);
+            direction.sample_indices = std::move(selected);
+        }
+        direction.sample_activations = true;
+        return true;
+    } catch (const std::exception &) {
+        return false;
+    }
+}
+
+ORBIT_EXPORT size_t orbit_direction_read_sample(void * state, double * output, size_t capacity) {
+    auto & direction = *static_cast<orbit_direction *>(state);
+    if (!direction.sample_activations || direction.error || output == nullptr ||
+            capacity != direction.activation_sample.size() ||
+            !std::all_of(direction.seen.begin(), direction.seen.end(), [](size_t rows) { return rows == 1; })) {
+        return 0;
+    }
+    std::memcpy(output, direction.activation_sample.data(), capacity*sizeof(double));
+    direction.sample_activations = false;
+    return capacity;
 }
 
 ORBIT_EXPORT const char * orbit_direction_check(void * state, size_t tokens) {
