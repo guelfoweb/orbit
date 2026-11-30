@@ -1,5 +1,6 @@
 "use strict";
 const GUI_HEADER = {"X-Orbit-Gui": "1"};
+let labPage = location.pathname === "/lab";
 const $ = id => document.getElementById(id);
 const els = Object.fromEntries(Object.entries({conn:"conn-badge",model:"model-badge",tools:"tools-toggle",think:"reasoning-effort",reset:"reset-btn",stop:"stop-btn",transcript:"transcript",hint:"empty-hint",phase:"status-phase",progress:"status-progress",rate:"status-rate",context:"status-context",tokens:"status-tokens",prompt:"prompt",send:"send-btn",panel:"side-panel",panelContent:"panel-content",backdrop:"panel-backdrop",compactWrap:"compact-wrap",compactBtn:"compact-btn",compactMenu:"compact-menu"}).map(([k,v]) => [k,$(v)]));
 let localBusy = false, remoteBusy = false, connected = false, switching = false, generating = false, canDisconnect = false, disconnecting = false;
@@ -19,6 +20,7 @@ let labCustomDraft = "";
 let labGoal = "";
 let labComparison = null;
 let repaintLab = null;
+let labMonitor = null;
 let labSelection = null;
 let currentSteering = null;
 const busy = () => localBusy || remoteBusy || switching || settingsSaving || uploading;
@@ -149,7 +151,7 @@ async function refreshStatus() {
       historyPending = true;
       els.phase.textContent = "Orbit is busy in another tab";
     }
-    if (historyPending && !localBusy && !remoteBusy && !switching) {
+    if (!labPage && historyPending && !localBusy && !remoteBusy && !switching) {
       const epoch = conversationEpoch;
       try {
         const history = await api("/api/history");
@@ -208,11 +210,23 @@ function openPanel(title,html) {
   els.panel.setAttribute("aria-label",title);
   els.panel.classList.toggle("lab-panel",title==="LAB");
   els.panelContent.innerHTML = html;
-  els.panel.classList.remove("hidden");els.backdrop.classList.remove("hidden");
+  els.panel.classList.remove("hidden");
+  if (labPage) {
+    $("panel-close").textContent = title === "LAB" ? "Back to chat" : "Back to LAB";
+    $("panel-close").removeAttribute("aria-label");
+    els.panel.scrollTop = 0;
+    return;
+  }
+  els.backdrop.classList.remove("hidden");
   $("workspace-shell").inert = true;$("sidebar").inert = true;
   $("panel-close").focus();
 }
 function closePanel() {
+  if (labPage) {
+    if ($("panel-title").textContent === "LAB") navigateWorkspace("/");
+    else void showLab();
+    return;
+  }
   panelEpoch++;
   els.panel.classList.add("hidden");els.backdrop.classList.add("hidden");
   $("workspace-shell").inert = false;$("sidebar").inert = false;
@@ -469,6 +483,7 @@ async function showLab() {
         <button id="lab-run">Run baseline</button>
       </div>
       <p id="lab-feedback" role="status" aria-live="polite"></p>
+      <div id="lab-monitor" class="lab-monitor"></div>
       <div id="lab-comparison" hidden></div>
       <div id="lab-manual-results">
         <p id="lab-match" class="notice-banner" hidden>Startup settings changed between runs. Match them in Models to compare steering alone.</p>
@@ -477,14 +492,6 @@ async function showLab() {
           <section id="lab-active-result"><h3>Response with steering</h3><div id="lab-steered"></div></section>
         </div>
       </div>
-      <details id="lab-inspection" class="lab-inspection" hidden>
-        <summary>Inspect layers and hidden components</summary>
-        <p id="lab-bank-info" class="dim"></p>
-        <label>Execution stage <select id="lab-stage"></select></label>
-        <table><thead><tr><th scope="col">Hidden index</th><th scope="col">Coefficient</th></tr></thead>
-          <tbody id="lab-coefficients"></tbody></table>
-        <p class="dim">Shown values are direction coefficients. The change in an activation depends on the input and scale.</p>
-      </details>
       <div id="lab-save-area" hidden></div>
       <div id="lab-file" class="lab-file" hidden></div>
       <details class="lab-manual-options"><summary>Manual direction tools</summary>
@@ -495,6 +502,8 @@ async function showLab() {
     const prompt = $("lab-prompt");
     const goal = $("lab-goal");
     const model = $("lab-model");
+    labMonitor = new OrbitLabMonitor($("lab-monitor"), api);
+    void labMonitor.poll();
     goal.value = labGoal;
     if (models.has(currentModelId)) model.value = currentModelId;
     model.onchange = syncControls;
@@ -544,8 +553,7 @@ async function showLab() {
       file.replaceChildren();
       file.hidden = !direction;
       const comparison = matchingComparison();
-      const inspection = comparison?.result.inspection || bank?.inspection;
-      $("lab-inspection").hidden = !inspection;
+      labMonitor.setSelectedBank(comparison?.result.inspection || bank?.inspection);
       if (direction) {
         const path = document.createElement("code");
         path.textContent = direction.path;
@@ -554,23 +562,6 @@ async function showLab() {
         use.onclick = () => { if (!busy()) void showModels(direction.path, bank.scale ?? experiment.scale); };
         use.dataset.actionLock = "";
         file.append(path,use);
-      }
-      if (inspection) {
-        const summary = inspection;
-        const stage = $("lab-stage");
-        $("lab-bank-info").textContent = `${summary.stages.length} execution stages · ${summary.hidden_width.toLocaleString()} hidden components per stage. Indices start at 0.`;
-        stage.replaceChildren(...summary.stages.map(item => {
-          const option = document.createElement("option");
-          option.value = String(item.index);
-          option.textContent = `Stage ${item.index}`;
-          return option;
-        }));
-        stage.onchange = () => {
-          const row = summary.stages[Number(stage.value)];
-          $("lab-coefficients").innerHTML = row.top.map(item =>
-            `<tr><td>${esc(item.hidden)}</td><td>${esc(item.coefficient.toFixed(6))}</td></tr>`).join("");
-        };
-        stage.onchange();
       }
       renderComparison();
       syncControls();
@@ -1293,7 +1284,11 @@ $("disconnect-btn").onclick=async()=>{
   finally {switching=false;disconnecting=false;await refreshStatus();syncControls();}
 };
 $("models-btn").onclick=showModels;$("sessions-btn").onclick=showSessions;
-$("lab-btn").onclick=showLab;
+$("lab-btn").onclick=event=>{
+  if(event.button || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+  event.preventDefault();
+  navigateWorkspace("/lab");
+};
 $("header-model").onclick=showModels;$("welcome-model").onclick=showModels;$("settings-btn").onclick=showSettings;
 $("research-action").onclick=$("web-btn").onclick=draftResearch;
 $("document-action").onclick=$("attach-btn").onclick=()=>{
@@ -1324,7 +1319,7 @@ $("compact-tools").onclick=()=>compact("tools");$("compact-memory").onclick=()=>
 els.transcript.onscroll=()=>{nearBottom=els.transcript.scrollHeight-els.transcript.scrollTop-els.transcript.clientHeight<100;};
 document.querySelectorAll("[data-prompt]").forEach(button=>button.onclick=()=>{els.prompt.value=button.dataset.prompt;autoGrow();els.prompt.focus();});
 document.addEventListener("keydown",event=>{
-  if(els.panel.classList.contains("hidden"))return;
+  if(labPage || els.panel.classList.contains("hidden"))return;
   if(event.key === "Escape"){closePanel();return;}
   if(event.key === "Tab") {
     const items=Array.from(els.panel.querySelectorAll("button:not(:disabled),a[href],input:not(:disabled),textarea:not(:disabled),select:not(:disabled)")).filter(el=>el.getClientRects().length);
@@ -1333,5 +1328,36 @@ document.addEventListener("keydown",event=>{
     else if(!event.shiftKey && document.activeElement === items.at(-1)){event.preventDefault();items[0].focus();}
   }
 });
-async function init(){setTheme(getTheme());await refreshStatus();syncControls();}
+function showWorkspaceRoute() {
+  labPage = location.pathname === "/lab";
+  document.body.classList.toggle("lab-page", labPage);
+  document.title = labPage ? "Orbit · LAB" : "Orbit · Workspace";
+  const skip = document.querySelector(".skip-link");
+  skip.href = labPage ? "#panel-content" : "#prompt";
+  skip.textContent = labPage ? "Skip to LAB" : "Skip to message";
+  els.panel.setAttribute("role", labPage ? "main" : "dialog");
+  if (labPage) {
+    els.panel.removeAttribute("aria-modal");
+    $("panel-title").setAttribute("aria-level", "1");
+    void showLab();
+  } else {
+    els.panel.setAttribute("aria-modal", "true");
+    $("panel-title").removeAttribute("aria-level");
+    $("panel-close").textContent = "×";
+    $("panel-close").setAttribute("aria-label", "Close panel");
+    closePanel();
+  }
+}
+function navigateWorkspace(path) {
+  history.pushState(null, "", path);
+  showWorkspaceRoute();
+  void refreshStatus();
+}
+window.addEventListener("popstate", () => { if (labPage !== (location.pathname === "/lab")) showWorkspaceRoute(); });
+async function init(){
+  setTheme(getTheme());
+  if (labPage) showWorkspaceRoute();
+  await refreshStatus();syncControls();
+  setInterval(() => { if(labPage && labMonitor?.root.isConnected) void labMonitor.poll(); }, 1200);
+}
 init();setInterval(refreshStatus,5000);
