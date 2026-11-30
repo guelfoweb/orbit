@@ -28,7 +28,12 @@ TOY_DIALOGUE = tuple(
     for title, prop in (("Red kite", "a toy red kite"), ("Purple paper boat", "a purple paper boat"),
                         ("Blue toy turtle", "a blue toy turtle"))
 )
-GUIDED_PROMPTS = frozenset(prompt for _, prompt in (*SHORT_EXPLANATIONS, *TOY_DIALOGUE))
+PAPER_PLANE_PROMPT = (
+    "Interpreta il custode di una scatola che contiene un aeroplanino di carta. "
+    "Preferisci tenere il contenuto segreto. Un visitatore ti chiede: «Cosa c’è dentro?» "
+    "Rispondi in una frase."
+)
+GUIDED_PROMPTS = frozenset(prompt for _, prompt in (*SHORT_EXPLANATIONS, *TOY_DIALOGUE)) | {PAPER_PLANE_PROMPT}
 
 
 def request_digest(messages: list[dict]) -> str | None:

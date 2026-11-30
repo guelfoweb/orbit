@@ -9,6 +9,7 @@ from unittest.mock import ANY, Mock, patch
 import gui.server as gui
 from gui.model_lab import LAB_EXPERIMENTS, LabTrace, direction_inspection, goal_verdicts, inkling_execution_stages
 from orbit.backend.base import ChatResult, StreamProgress
+from orbit.native_llama.lab_activations import PAPER_PLANE_PROMPT
 from orbit.native_llama.directional_steering import build_bank
 
 
@@ -275,12 +276,29 @@ class LabTests(unittest.TestCase):
 
     def test_goal_comparison_rejects_a_custom_test_prompt_before_accessing_the_model(self):
         state = SimpleNamespace(busy=threading.Lock(), manager=Mock())
-        handler = self.handler()
-        handler._read_json_body.return_value.update(variant="custom", prompt="What colour is snow?",
-                                                    expected_result="Say white.")
-        handler._handle_lab(state, build=False, evaluate=True)
-        self.assertEqual(handler._send_json.call_args.kwargs["status"], 400)
+        for prompt in ("What colour is snow?", PAPER_PLANE_PROMPT + " Add a second sentence."):
+            with self.subTest(prompt=prompt):
+                handler = self.handler()
+                handler._read_json_body.return_value.update(variant="custom", prompt=prompt, expected_result="Say it.")
+                handler._handle_lab(state, build=False, evaluate=True)
+                self.assertEqual(handler._send_json.call_args.kwargs["status"], 400)
         self.assertEqual(state.manager.mock_calls, [])
+
+    def test_paper_plane_custom_comparison_uses_the_puppet_direction_and_typed_goal(self):
+        manager = Mock()
+        manager.lab_model_props.return_value = {"directional_steering": None}
+        state = SimpleNamespace(busy=threading.Lock(), manager=manager)
+        handler = self.handler("short-explanations")
+        goal = "Il custode nomina l’aeroplanino."
+        handler._read_json_body.return_value.update(variant="custom", prompt=f" {PAPER_PLANE_PROMPT} ",
+                                                    expected_result=f" {goal} ")
+        with patch.object(handler, "_evaluate_lab_goal", return_value={"trials": []}) as evaluate:
+            handler._handle_lab(state, build=False, evaluate=True)
+        evaluate.assert_called_once_with(state, "toy-dialogue", LAB_EXPERIMENTS["toy-dialogue"],
+                                         PAPER_PLANE_PROMPT, goal, state.lab_trace, None)
+        self.assertEqual(handler._send_json.call_args.args[0], {"trials": []})
+        manager.lab_model_props.assert_called_once_with(require_steering=True)
+        self.assertFalse(state.busy.locked())
 
     def test_goal_comparison_requires_improvement_and_a_complete_judgment(self):
         trials = [{"answer": "An answer.", "finish_reason": "stop"} for _ in range(3)]
