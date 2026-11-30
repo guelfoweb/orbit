@@ -80,9 +80,10 @@ class OrbitActivationHistory {
     const index = selected < 0 ? points.length - 1 : selected;
     const point = points[index];
     const show = value => value === 0 ? "0" : Number(value.toPrecision(5)).toString();
+    const reading = `Token ${point.token} · scale ${point.scale} · Before ${show(point.before)} · After ${show(point.after)}`;
     this.nodes.cursor.value = String(index);
-    this.nodes.cursor.setAttribute("aria-valuetext", `Token ${point.token}`);
-    this.nodes.reading.textContent = `Token ${point.token} · scale ${point.scale} · Before ${show(point.before)} · After ${show(point.after)}`;
+    this.nodes.cursor.setAttribute("aria-valuetext", reading);
+    this.nodes.reading.textContent = reading;
     const ctx = canvas.getContext("2d");
     if (!ctx) return;
     const style = getComputedStyle(this.root);
