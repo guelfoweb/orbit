@@ -32,6 +32,7 @@ class OrbitLabMonitor {
               <h4 data-lab="stage-title"></h4>
               <label class="lab-follow"><input data-lab="follow" type="checkbox" checked> Follow the active scale</label>
               <label class="lab-scale">Preview scale <input data-lab="scale" type="range" min="-2" max="2" step="0.05" value="0"><output data-lab="scale-value"></output></label>
+              <p data-lab="scale-source" class="dim"></p>
               <p data-lab="projection" class="lab-projection-value"></p>
               <p class="dim">At 100% the directional component is unchanged. At 0% it is removed. Negative values reverse it.</p>
             </div>
@@ -132,6 +133,7 @@ class OrbitLabMonitor {
       return;
     }
     if (this.visibleBank !== bank) {
+      if (this.visibleBank?.sha256 !== bank.sha256 && this.nodes.follow.checked) this.nodes.scale.value = "0";
       this.visibleBank = bank;
       const order = bank.execution_order?.length ? bank.execution_order : bank.stages;
       this.stages = new Map(bank.stages.map(stage => [stage.index, {...stage}]));
@@ -167,7 +169,18 @@ class OrbitLabMonitor {
     const stage = this.stages?.get(this.stage);
     if (!stage) return;
     const {follow, scale, projection, coefficients, stages} = this.nodes;
-    if (follow.checked && Number.isFinite(this.trace?.scale)) scale.value = this.trace.scale;
+    const sameBank = this.visibleBank?.sha256 === this.liveBank?.sha256;
+    const liveScale = sameBank && this.trace?.activity === "running" ? this.trace.scale : null;
+    const suggested = sameBank && this.trace?.step === "done" ? this.trace.suggested_scale : null;
+    let scaleSource = "Manual preview";
+    if (follow.checked && Number.isFinite(liveScale)) {
+      scale.value = liveScale;
+      scaleSource = "Following the scale used by the current step";
+    } else if (follow.checked && Number.isFinite(suggested)) {
+      scale.value = suggested;
+      scaleSource = "Previewing the suggested scale";
+    }
+    if (this.nodes["scale-source"].textContent !== scaleSource) this.nodes["scale-source"].textContent = scaleSource;
     const selected = Number(scale.value);
     if (this.lastStage === stage && this.lastScale === selected) return;
     this.lastStage = stage;

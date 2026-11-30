@@ -76,8 +76,14 @@ function syncControls() {
     (customLabPrompt && (Boolean(currentSteering) || !$("lab-prompt").value.trim()));
   if ($("lab-build")) $("lab-build").disabled = locked || !labSteeringReady() || customLabPrompt;
   if ($("lab-evaluate")) $("lab-evaluate").disabled = locked || !labSteeringReady() || customLabPrompt || !labGoal.trim();
-  if ($("lab-load")) $("lab-load").disabled = locked || $("lab-load").dataset.unavailable === "true" ||
-    !$("lab-model").value || (labReady() && currentModelId === $("lab-model").value && currentAccelerator === "cpu");
+  if ($("lab-load")) {
+    const model = $("lab-model");
+    if (!model.dataset.touched && !model.value && [...model.options].some(option => option.value === currentModelId)) {
+      model.value = currentModelId;
+    }
+    $("lab-load").disabled = locked || $("lab-load").dataset.unavailable === "true" ||
+      !model.value || (labReady() && currentModelId === model.value && currentAccelerator === "cpu");
+  }
   for (const id of ["lab-experiment","lab-variant","lab-prompt","lab-model"]) {
     if ($(id)) $(id).disabled = locked;
   }
@@ -215,6 +221,7 @@ function openPanel(title,html) {
     $("panel-close").textContent = title === "LAB" ? "Back to chat" : "Back to LAB";
     $("panel-close").removeAttribute("aria-label");
     els.panel.scrollTop = 0;
+    els.panel.focus({preventScroll:true});
     return;
   }
   els.backdrop.classList.remove("hidden");
@@ -506,7 +513,7 @@ async function showLab() {
     void labMonitor.poll();
     goal.value = labGoal;
     if (models.has(currentModelId)) model.value = currentModelId;
-    model.onchange = syncControls;
+    model.onchange = () => { model.dataset.touched = "true"; syncControls(); };
     const renderResult = (id, result) => {
       const node = $(id);
       node.replaceChildren();

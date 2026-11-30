@@ -137,6 +137,7 @@ class LabTrace:
         self.id = uuid4().hex
         self.started = monotonic()
         self.bank = None
+        self.suggested_scale = None
         self.frame = {"step": "extract", "scale": None, "activity": "waiting", "elapsed": 0}
 
     def update(self, step: str, *, activity: str = "waiting", scale: float | None = None,
@@ -149,6 +150,7 @@ class LabTrace:
         bank = self.bank
         elapsed = frame["elapsed"] if frame["step"] in ("done", "failed") else monotonic() - self.started
         return {**frame, "id": self.id, "elapsed": round(elapsed, 1), "has_bank": bank is not None,
+                "suggested_scale": self.suggested_scale,
                 "inspection": bank if known_bank != self.id else None}
 
 
@@ -191,5 +193,6 @@ def direction_inspection(path: Path, model: Path | None = None) -> dict:
             "top": [{"hidden": hidden, "coefficient": coefficient} for hidden, coefficient in top],
         })
     order = inkling_execution_stages(model, direction.layers) if model is not None else []
-    return {"component": direction.component, "hidden_width": direction.width, "stages": stages,
+    return {"component": direction.component, "sha256": direction.sha256,
+            "hidden_width": direction.width, "stages": stages,
             "execution_order": order}

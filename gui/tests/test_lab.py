@@ -57,8 +57,10 @@ class LabTests(unittest.TestCase):
         self.assertIsNone(snapshot["inspection"])
         self.assertTrue(snapshot["has_bank"])
         self.assertEqual(snapshot["progress"]["current"], 18)
-        trace.update("done", scale=2)
-        self.assertEqual(trace.snapshot()["scale"], 2)
+        trace.suggested_scale = 2
+        trace.update("done")
+        self.assertIsNone(trace.snapshot()["scale"])
+        self.assertEqual(trace.snapshot()["suggested_scale"], 2)
         self.assertIsNone(trace.snapshot()["progress"])
 
     def test_capture_reports_only_new_complete_pairs(self):

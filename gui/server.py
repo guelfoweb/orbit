@@ -2207,7 +2207,8 @@ class GuiRequestHandler(BaseHTTPRequestHandler):
                 draft = LabDirectionDraft(uuid.uuid4().hex, name, winning_launch.direction_scale, winning_launch.direction_bytes)
                 state.lab_direction_draft = draft
                 recommendation = {"draft": draft.id, "scale": draft.scale}
-            trace.update("done", scale=recommendation["scale"] if recommendation else 0)
+                trace.suggested_scale = draft.scale
+            trace.update("done")
             return {"trials": trials, "verdicts": verdicts, "inspection": inspection,
                     "recommendation": recommendation}
 
