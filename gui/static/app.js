@@ -157,14 +157,54 @@ function closePanel() {
   lastFocus?.focus();
 }
 function panelError(title,error) {openPanel(title,`<p class="error-text" role="alert">${esc(error.message)}</p>`);}
+const modelOptions = (values = {}) => ({
+  threads: values?.threads ?? null,
+  threads_batch: values?.threads_batch ?? null,
+  repack: values?.repack || null,
+  direction_file: values?.direction_file || null,
+  direction_scale: values?.direction_file ? (values.direction_scale ?? -0.5) : null,
+});
+function savedModelConfig(id) {
+  try { return JSON.parse(localStorage.getItem(`orbit-model-config:${id}`)) || {}; }
+  catch { return {}; }
+}
+function storeModelConfig(id, config) {
+  try { localStorage.setItem(`orbit-model-config:${id}`, JSON.stringify(config)); }
+  catch { /* The loaded configuration remains available from the server. */ }
+}
+function readModelOptions(row) {
+  if (row.querySelector(".model-accelerator").value !== "cpu") return modelOptions();
+  const form = row.querySelector(".model-config");
+  const number = name => form.elements[name]?.value ? form.elements[name].valueAsNumber : null;
+  return modelOptions({
+    threads: number("threads"),
+    threads_batch: number("threads_batch"),
+    repack: form.elements.repack.value,
+    direction_file: form.elements.direction_file?.value.trim(),
+    direction_scale: number("direction_scale"),
+  });
+}
 function syncModelRow(row) {
-  const select=row.querySelector(".model-accelerator"), button=row.querySelector(".model-select");
-  const data=button.dataset;
-  const ready=select.value==="intel-gpu" ? data.gpuReady==="true" : data.cpuReady==="true";
-  const current=data.active==="true" && select.value===data.activeDevice;
-  button.disabled=busy() || data.available!=="true" || data.canSwitch!=="true" || !ready;
-  button.textContent=data.local!=="true" ? "Not downloaded" : data.available!=="true" ? "Unsupported"
-    : !ready ? "Backend unavailable" : current ? "New chat" : "Load model";
+  const select = row.querySelector(".model-accelerator");
+  const button = row.querySelector(".model-select");
+  const toggle = row.querySelector(".model-config-toggle");
+  const form = row.querySelector(".model-config");
+  const data = button.dataset;
+  const cpu = select.value === "cpu";
+  const ready = cpu ? data.cpuReady === "true" : data.gpuReady === "true";
+  const current = data.active === "true" && select.value === data.activeDevice;
+  const changed = JSON.stringify(readModelOptions(row)) !== data.activeOptions;
+  const selectable = data.available === "true" && data.canSwitch === "true";
+  button.disabled = busy() || !selectable || !ready;
+  toggle.disabled = busy() || !selectable;
+  form.querySelector("fieldset").disabled = busy() || !selectable || !cpu;
+  form.querySelector("fieldset").hidden = !cpu;
+  form.querySelector(".model-gpu-note").hidden = cpu;
+  if (form.elements.direction_scale) {
+    form.elements.direction_scale.disabled = !form.elements.direction_file.value.trim();
+  }
+  button.textContent = data.local !== "true" ? "Not downloaded" : data.available !== "true" ? "Unsupported"
+    : !ready ? "Backend unavailable" : current ? (changed ? "Apply settings" : "New chat") : "Load model";
 }
 function bindFilter(input, container, selector, empty) {
   input.oninput=()=>{
@@ -180,28 +220,114 @@ async function showModels() {
   try {
     const data = await api("/api/models");
     if (epoch!==panelEpoch) return;
-    const renderModel = m => {
-      const current = currentModelId && m.model_id === currentModelId;
-      const usable=m.available && m.verified;
-      return `<div class="model-row" data-search="${esc(m.model.toLowerCase())}"><div class="model-name">${esc(m.model)}<div><span class="tag ${m.verified?"":"warn"}">${m.verified?"Verified profile":"Unsupported profile"}</span>${current?'<span class="tag">Active</span>':""}</div></div><div class="model-actions"><select class="model-accelerator" aria-label="Device for ${esc(m.model)}" data-unavailable="${!usable || !data.can_switch}"><option value="cpu">CPU (default)</option><option value="intel-gpu" ${m.intel_gpu_ready?"":"disabled"} ${current && currentAccelerator==="intel-gpu"?"selected":""}>Intel GPU (experimental)</option></select><button class="model-select" data-active="${!!current}" data-active-device="${currentAccelerator}" data-cpu-ready="${m.backend_ready}" data-gpu-ready="${m.intel_gpu_ready}" data-available="${usable}" data-local="${m.available}" data-can-switch="${data.can_switch}" data-id="${esc(m.model_id)}" data-path="${esc(m.path)}" disabled>Load model</button></div></div>`;
+    const renderModel = (m, index) => {
+      const current = Boolean(currentModelId && m.model_id === currentModelId);
+      const usable = m.available && m.verified;
+      const key = m.model_id || m.path || m.model;
+      const configured = savedModelConfig(key);
+      const values = modelOptions(current && currentAccelerator === "cpu" ? data.launch_options : configured.options);
+      const selectedDevice = current ? currentAccelerator : configured.accelerator;
+      const configId = `model-config-${index}`;
+      const maxThreads = Number.isSafeInteger(data.max_threads) ? data.max_threads : 6;
+      return `<div class="model-row" data-search="${esc(m.model.toLowerCase())}">
+        <div class="model-heading">
+          <div class="model-name">${esc(m.model)}<div><span class="tag ${m.verified ? "" : "warn"}">${m.verified ? "Verified profile" : "Unsupported profile"}</span>${current ? '<span class="tag">Active</span>' : ""}</div></div>
+          <button type="button" class="model-config-toggle" aria-expanded="false" aria-controls="${configId}" aria-label="Configure ${esc(m.model)}">Configure</button>
+        </div>
+        <div class="model-config-wrap" id="${configId}" hidden>
+          <form class="model-config">
+            <fieldset>
+              <div class="model-config-grid">
+                <label>Threads <input type="number" name="threads" min="1" max="${maxThreads}" step="1" placeholder="Default" value="${esc(values.threads)}"></label>
+                <label>Batch threads <input type="number" name="threads_batch" min="1" max="${maxThreads}" step="1" placeholder="Default" value="${esc(values.threads_batch)}"></label>
+                <label class="model-config-wide">CPU weight repacking
+                  <select name="repack">${[["", "Default"], ["auto", "Auto"], ["off", "Off"], ["on", "On"]].map(([value, label]) => `<option value="${value}" ${(values.repack || "") === value ? "selected" : ""}>${label}</option>`).join("")}</select>
+                </label>
+                ${m.steering_supported ? `<label class="model-config-wide">Direction file
+                  <input type="text" name="direction_file" placeholder="Path to a .direction file" value="${esc(values.direction_file)}" maxlength="4096" spellcheck="false">
+                  <small>Use a path relative to the workspace or an absolute path.</small>
+                </label>
+                <label class="model-config-wide">Steering scale
+                  <input type="number" name="direction_scale" min="-2" max="2" step="any" placeholder="-0.5" value="${esc(values.direction_scale)}">
+                  <small>Enter a scale from −2 to 2. Zero turns steering off.</small>
+                </label>` : ""}
+              </div>
+            </fieldset>
+            <p class="dim model-gpu-note" hidden>Intel GPU uses its own startup profile.</p>
+          </form>
+        </div>
+        <div class="model-actions">
+          <select class="model-accelerator" aria-label="Device for ${esc(m.model)}" data-unavailable="${!usable || !data.can_switch}">
+            <option value="cpu">CPU (default)</option>
+            <option value="intel-gpu" ${m.intel_gpu_ready ? "" : "disabled"} ${m.intel_gpu_ready && selectedDevice === "intel-gpu" ? "selected" : ""}>Intel GPU (experimental)</option>
+          </select>
+          <button class="model-select" data-key="${esc(key)}" data-active="${current}" data-active-device="${currentAccelerator}" data-active-options="${esc(JSON.stringify(modelOptions(current ? data.launch_options : {})))}" data-cpu-ready="${m.backend_ready}" data-gpu-ready="${m.intel_gpu_ready}" data-available="${usable}" data-local="${m.available}" data-can-switch="${data.can_switch}" data-id="${esc(m.model_id)}" data-path="${esc(m.path)}" disabled>Load model</button>
+        </div>
+      </div>`;
     };
     const ready=m=>m.available && m.verified;
-    const group=(title,rows)=>rows.length ? `<section class="model-group"><h3>${title}</h3>${rows.map(renderModel).join("")}</section>` : "";
-    openPanel("Models",`<label class="sr-only" for="model-search">Find a model</label><input class="panel-search" id="model-search" type="search" placeholder="Find a model…"><p class="dim">Loading a different model or device starts a new chat.</p>${!data.can_switch?'<p class="notice-banner">Model selection is controlled by the external server.</p>':""}<div id="model-list">${group("Available & verified",data.models.filter(ready))}${group("Other models",data.models.filter(m=>!ready(m)))}</div><p id="model-empty" class="panel-empty" ${data.models.length?"hidden":""}>No matching models.</p>`);
+    const group=(title,rows)=>rows.length ? `<section class="model-group"><h3>${title}</h3>${rows.map(m => renderModel(m, data.models.indexOf(m))).join("")}</section>` : "";
+    openPanel("Models",`<label class="sr-only" for="model-search">Find a model</label><input class="panel-search" id="model-search" type="search" placeholder="Find a model…"><p class="dim">Loading a model or applying startup settings starts a new chat.</p>${!data.can_switch?'<p class="notice-banner">Model selection is controlled by the external server.</p>':""}<p id="model-load-error" class="error-text" role="alert" hidden></p><div id="model-list">${group("Available & verified",data.models.filter(ready))}${group("Other models",data.models.filter(m=>!ready(m)))}</div><p id="model-empty" class="panel-empty" ${data.models.length?"hidden":""}>No matching models.</p>`);
     bindFilter($("model-search"),$("model-list"),".model-row",$("model-empty"));
-    els.panelContent.querySelectorAll(".model-accelerator").forEach(select=>select.onchange=()=>syncModelRow(select.closest(".model-row")));
+    els.panelContent.querySelectorAll(".model-row").forEach(row => {
+      const select = row.querySelector(".model-accelerator");
+      const form = row.querySelector(".model-config");
+      const wrap = row.querySelector(".model-config-wrap");
+      const toggle = row.querySelector(".model-config-toggle");
+      const button = row.querySelector(".model-select");
+      select.onchange = () => syncModelRow(row);
+      form.oninput = () => syncModelRow(row);
+      const expand = expanded => {
+        wrap.hidden = !expanded;
+        toggle.setAttribute("aria-expanded", String(expanded));
+      };
+      toggle.onclick = () => expand(wrap.hidden);
+      form.onsubmit = event => {
+        event.preventDefault();
+        button.click();
+      };
+      button.onclick = async () => {
+        if (busy()) return;
+        const accelerator = select.value;
+        if (accelerator === "cpu" && !form.checkValidity()) {
+          expand(true);
+          form.reportValidity();
+          return;
+        }
+        const options = readModelOptions(row);
+        const reuse = button.textContent === "New chat";
+        switching = true;
+        syncControls();
+        notice(reuse ? "Starting a new chat with the loaded model…" : "Loading the selected model. This may take a few minutes…");
+        button.textContent = "Loading…";
+        try {
+          const active = await api("/api/model", {
+            model_id: button.dataset.id || null,
+            path: button.dataset.path || null,
+            accelerator,
+            launch_options: options,
+          });
+          storeModelConfig(button.dataset.key, {
+            accelerator,
+            options: accelerator === "cpu" ? active.launch_options || options : savedModelConfig(button.dataset.key).options,
+          });
+          clearTranscript();
+          if (epoch === panelEpoch) closePanel();
+          notice("");
+        } catch (error) {
+          notice(error.message);
+          if (epoch === panelEpoch) {
+            $("model-load-error").textContent = error.message;
+            $("model-load-error").hidden = false;
+          }
+        } finally {
+          switching = false;
+          remoteBusy = false;
+          await refreshStatus();
+        }
+      };
+    });
     syncControls();
-    els.panelContent.querySelectorAll(".model-select").forEach(button=>button.addEventListener("click",async()=>{
-      if (busy()) return;
-      const reuse=button.dataset.active==='true' && button.closest('.model-row').querySelector('.model-accelerator').value===button.dataset.activeDevice;
-      switching = true;syncControls();notice(reuse ? "Starting a new chat with the loaded model…" : "Loading the selected model. This may take a few minutes…");
-      button.textContent = "Loading…";
-      try {
-        await api("/api/model",{model_id:button.dataset.id || null,path:button.dataset.path || null,accelerator:button.closest(".model-row").querySelector(".model-accelerator").value});
-        clearTranscript();if(epoch===panelEpoch)closePanel();notice("");
-      } catch (error) {notice(error.message);if(epoch===panelEpoch)panelError("Models",error);}
-      finally {switching=false;remoteBusy=false;await refreshStatus();}
-    }));
   } catch(error) {if(epoch===panelEpoch)panelError("Models",error);}
 }
 async function loadSession(file) {

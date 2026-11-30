@@ -29,7 +29,16 @@ An externally started server keeps ownership of its model.
 
 ## Directional steering
 
-Start the [native server with a direction file](../README.md#directional-steering).
+In a GUI-managed server, open **Models** and select **Configure** beside the
+model. Choose the device below the model name. For CPU, the form allows thread
+counts and CPU weight repacking. On IQ1_S it also accepts a local direction
+file and a scale. Use an absolute path or a path relative to the workspace.
+Select **Apply settings** or **Load model** to start the server with those
+options. The browser remembers the configuration after a successful load.
+Intel GPU uses its tuned startup profile.
+
+For a server started from the terminal, start the
+[native server with a direction file](../README.md#directional-steering).
 Connect the GUI to that running server with
 
 ```bash
