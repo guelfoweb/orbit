@@ -108,6 +108,47 @@ class LabTests(unittest.TestCase):
         self.assertEqual(runtime.return_value.ask_chat.call_args.args[0], sample)
         self.assertEqual(handler._send_json.call_args.args[0]["prompt"], sample)
 
+    def test_custom_prompt_runs_in_a_fresh_context_with_steering_off(self):
+        manager = Mock(base_url="http://127.0.0.1:12120")
+        manager.lab_model_props.return_value = {"directional_steering": None}
+        manager.active_launch_options.return_value = {}
+        state = SimpleNamespace(manager=manager, busy=threading.Lock(), runtime=Mock())
+        handler = self.handler()
+        handler._read_json_body.return_value.update(variant="custom", prompt="  What colour is snow?  ")
+        with patch.object(gui, "LlamaServerBackend"), patch.object(gui, "ChatRuntime") as runtime:
+            runtime.return_value.ask_chat.return_value = ChatResult("White.", "inkling", "stop", [], 30, 10, 0, None, None)
+            handler._handle_lab(state, build=False)
+        runtime.return_value.ask_chat.assert_called_once_with(
+            "What colour is snow?", temperature=0.0, max_tokens=480, on_final_delta=ANY,
+        )
+        response = handler._send_json.call_args.args[0]
+        self.assertEqual(response["prompt"], "What colour is snow?")
+        self.assertIsNone(response["steering"])
+        self.assertEqual(state.runtime.mock_calls, [])
+
+    def test_custom_prompt_cannot_run_with_active_or_unknown_steering(self):
+        manager = Mock()
+        state = SimpleNamespace(manager=manager, busy=threading.Lock())
+        for props in ({"directional_steering": {"scale": -0.5}}, {}):
+            with self.subTest(props=props), patch.object(gui, "ChatRuntime") as runtime:
+                manager.lab_model_props.return_value = props
+                handler = self.handler()
+                handler._read_json_body.return_value.update(variant="custom", prompt="What colour is snow?")
+                handler._handle_lab(state, build=False)
+                self.assertEqual(handler._send_json.call_args.kwargs["status"], 409)
+                runtime.assert_not_called()
+                self.assertFalse(state.busy.locked())
+
+    def test_custom_prompt_cannot_trigger_a_direction_build_or_run_with_empty_input(self):
+        state = SimpleNamespace(busy=threading.Lock(), manager=Mock())
+        for build, prompt in ((True, "What colour is snow?"), (False, " "), (False, "x" * 2001)):
+            with self.subTest(build=build, size=len(prompt)):
+                handler = self.handler()
+                handler._read_json_body.return_value.update(variant="custom", prompt=prompt)
+                handler._handle_lab(state, build=build)
+                self.assertEqual(handler._send_json.call_args.kwargs["status"], 400)
+        self.assertEqual(state.manager.mock_calls, [])
+
     def test_build_uses_paired_examples_and_imports_a_valid_direction(self):
         with TemporaryDirectory() as root:
             manager = Mock()

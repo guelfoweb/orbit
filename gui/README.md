@@ -62,6 +62,10 @@ and minimum reasoning effort. The run results are kept in the current browser
 tab. The finish reason describes generation completion, including a token
 limit, while the answer text shows what the model chose to say.
 
+Edit **Test prompt** or choose **Custom prompt** to type a baseline of your
+own. Set the steering scale to zero in **Models** before running it. The
+custom draft and its result stay in the browser tab.
+
 **Build FFN direction** uses the paired examples for the selected sample. Orbit
 stops its model, runs the shared CPU extractor, reconnects the original model,
 and saves an `.ff.direction` file under the workspace's attachments directory.
