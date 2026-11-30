@@ -63,7 +63,11 @@ class SourceLinkTests(unittest.TestCase):
         for raw in (FETCH.replace('https://example.org/final','javascript:alert(1)'), FETCH.replace('status: ok','status: error')):
             with self.subTest(raw=raw),tempfile.TemporaryDirectory() as root:
                 _, record, runtime = self.fixture(root,raw,'fetch_url')
-                self.assertEqual(current_source_links(runtime,record.evidence_id)[record.evidence_id]['links'],[])
+                sources = current_source_links(runtime, record.evidence_id)
+                if 'status: error' in raw:
+                    self.assertNotIn(record.evidence_id, sources)
+                else:
+                    self.assertEqual(sources[record.evidence_id]['links'], [])
         for url in ('javascript:alert(1)','https://user:secret@example.org/','https://example.org:bad/','https://example.org/\npoison','//example.org/'):
             self.assertIsNone(safe_source_url(url))
 

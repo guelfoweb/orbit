@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import os
 import re
+import shlex
 from dataclasses import replace
 from pathlib import Path
 from typing import Callable
+from urllib.parse import urlsplit
 
 from orbit.backend import ChatResult
 from orbit.backend.base import Message, StreamProgress, ToolCallParseError
@@ -167,12 +169,43 @@ def run_tool_loop(
     active_tools = tools
     active_allowed_tool_names = allowed_tool_names
     offer_auto_followup = False
+    failed_web_target: tuple[str, str] | None = None
+    attempted_web_targets: set[tuple[str, str]] = set()
 
     # These local helpers still couple policy and runtime counters in one place.
     # The state objects only store turn-local facts; they do not decide tasks.
 
     def answer_from_tool_results(**kwargs) -> ChatResult:
         return runtime._answer_from_tool_results(workdir=Path(workdir), **kwargs)
+
+    def web_evidence_unavailable() -> ChatResult:
+        content = "I couldn’t verify this from the available web sources."
+        runtime.messages.append({"role": "assistant", "content": content})
+        if on_final_delta is not None:
+            on_final_delta(content)
+        return ChatResult(
+            content=content, model=None, finish_reason="stop", tool_calls=[],
+            prompt_tokens=None, completion_tokens=None, cached_tokens=None,
+            prompt_tokens_per_second=None, generation_tokens_per_second=None,
+        )
+
+    def observe_native_web_lookup(
+        tool_call: dict[str, object], execution: ToolExecution,
+    ) -> tuple[str, str] | None:
+        if not allow_native_auto_followup or turn.requested_user_url:
+            return None
+        target = _web_call_target(tool_call)
+        if target is None:
+            return None
+        attempted_web_targets.add(target)
+        return target if _web_evidence_available(target, execution) is False else None
+
+    def can_offer_native_followup() -> bool:
+        return (
+            allow_native_auto_followup and canonical_gate_enabled and shell_full_enabled
+            and post_tool_final_reuse_enabled and max_loops > 1
+            and not repair.shell_error_final_pending and not has_pending_internal_request()
+        )
 
     def write_artifact(arguments: dict[str, object]) -> ToolExecution:
         nonlocal artifact_path_pending_verification, artifact_pending_verification
@@ -993,15 +1026,13 @@ def run_tool_loop(
                     ),
                 )
                 runtime.messages.append(history_message)
+                failed_web_target = observe_native_web_lookup(tool_call, execution)
                 offer_auto_followup = (
-                    allow_native_auto_followup and canonical_gate_enabled and shell_full_enabled
-                    and post_tool_final_reuse_enabled and max_loops > 1
-                    and execution.terminal_outcome == "executed"
+                    can_offer_native_followup()
+                    and (execution.terminal_outcome == "executed" or failed_web_target is not None)
                     and not _tool_call_is_mutating(tool_call)
-                    and not repair.shell_error_final_pending
-                    and not has_pending_internal_request()
                 )
-                if not offer_auto_followup and should_handoff_to_final_from_tool():
+                if failed_web_target is None and not offer_auto_followup and should_handoff_to_final_from_tool():
                     return answer_from_tool_results(
                         temperature=temperature,
                         max_tokens=max_tokens,
@@ -1040,6 +1071,8 @@ def run_tool_loop(
         offer_auto_followup = (
             offer_auto_followup and not repair.shell_error_final_pending and not has_pending_internal_request()
         )
+        if failed_web_target is not None and not offer_auto_followup:
+            return web_evidence_unavailable()
         if repair.shell_error_final_pending or not has_pending_internal_request():
             if not (turn.pending_completion_guard or offer_auto_followup):
                 return answer_from_tool_results(
@@ -1054,6 +1087,8 @@ def run_tool_loop(
                     compact_window=repair.shell_error_final_pending,
                 )
         if state.round_limit_reached() and not has_pending_internal_request():
+            if failed_web_target is not None:
+                return web_evidence_unavailable()
             return answer_from_tool_results(
                 temperature=temperature,
                 max_tokens=max_tokens,
@@ -1065,6 +1100,8 @@ def run_tool_loop(
                 use_tool_prompt=state.used_tool_call_prompt,
             )
     for loop_index in range(1, max_loops + 1):
+        if failed_web_target is not None and not offer_auto_followup:
+            return web_evidence_unavailable()
         executing_mutation_verification = repair.mutation_verification_pending
         executing_mutation_verification_repair = repair.mutation_verification_repair_pending
         executing_mutation_semantic_repair = repair.mutation_semantic_repair_pending
@@ -1182,8 +1219,13 @@ def run_tool_loop(
                 result = runtime._request_native_auto(
                     followup_tools, temperature=temperature, max_tokens=max_tokens, on_progress=on_progress,
                     on_model_step=on_model_step, on_phase_start=on_phase_start, after_tool=True,
+                    web_recovery=failed_web_target is not None,
                 )
-                _, analysis = native_auto.admit(result, followup_tools)
+                call, analysis = native_auto.admit(result, followup_tools)
+                if failed_web_target is not None:
+                    retry_target = _web_call_target(call) if call is not None else None
+                    if retry_target is None or retry_target in attempted_web_targets:
+                        raise ToolCallParseError("Web recovery requires a different web lookup.")
                 if analysis is not None:
                     raise ToolCallParseError("Artifact analysis cannot begin after an AUTO tool observation.")
                 return result
@@ -1214,6 +1256,8 @@ def run_tool_loop(
                 if artifact_verification_round:
                     abort_pending_artifact()
                 raise
+            if failed_web_target is not None:
+                return web_evidence_unavailable()
             return answer_from_tool_results(
                 temperature=temperature, max_tokens=max_tokens, on_final_delta=on_final_delta,
                 on_progress=on_progress, on_model_step=on_model_step, on_phase_start=on_phase_start,
@@ -1561,7 +1605,7 @@ def run_tool_loop(
                 decision=repaired_decision,
             )
             assert canonical_decision is not None
-        if result.tool_calls and loop_guardrails_allowed(canonical_decision) and any(
+        if failed_web_target is None and result.tool_calls and loop_guardrails_allowed(canonical_decision) and any(
             _should_guard_existing_file_rewrite(
                 tool_call,
                 workdir=workdir,
@@ -1579,7 +1623,8 @@ def run_tool_loop(
             )
             request_minimal_patch_guard()
             continue
-        if result.tool_calls and loop_guardrails_allowed(canonical_decision) and should_nudge_analysis_completion(result.tool_calls):
+        if (failed_web_target is None and result.tool_calls and loop_guardrails_allowed(canonical_decision)
+                and should_nudge_analysis_completion(result.tool_calls)):
             record_terminal(
                 attempt_id=attempt_id,
                 report=shadow_report,
@@ -1590,7 +1635,8 @@ def run_tool_loop(
             )
             request_analysis_completion_guard()
             continue
-        if result.tool_calls and loop_guardrails_allowed(canonical_decision) and should_nudge_file_recovery(result.tool_calls):
+        if (failed_web_target is None and result.tool_calls and loop_guardrails_allowed(canonical_decision)
+                and should_nudge_file_recovery(result.tool_calls)):
             record_terminal(
                 attempt_id=attempt_id,
                 report=shadow_report,
@@ -1610,6 +1656,8 @@ def run_tool_loop(
                 reason="repeated_tool_call",
                 phase=produced_by_phase or "tool_call",
             )
+            if failed_web_target is not None:
+                return web_evidence_unavailable()
             turn.mark_finalizable()
             return answer_from_tool_results(
                 temperature=temperature,
@@ -1880,6 +1928,28 @@ def run_tool_loop(
                 ),
             )
             runtime.messages.append(history_message)
+            if failed_web_target is not None:
+                recovery_target = _web_call_target(tool_call)
+                if recovery_target is None or _web_evidence_available(recovery_target, execution) is not True:
+                    return web_evidence_unavailable()
+                turn.mark_finalizable()
+                return answer_from_tool_results(
+                    temperature=temperature,
+                    max_tokens=max_tokens,
+                    on_final_delta=on_final_delta,
+                    on_progress=on_progress,
+                    on_model_step=on_model_step,
+                    on_phase_start=on_phase_start,
+                    loop=loop_index + 1,
+                    use_tool_prompt=False,
+                    compact_window=True,
+                )
+            failed_web_target = observe_native_web_lookup(tool_call, execution)
+            if failed_web_target is not None:
+                if (not can_offer_native_followup() or state.round_limit_reached() or loop_index >= max_loops):
+                    return web_evidence_unavailable()
+                offer_auto_followup = True
+                continue
             if artifact_finalization_required:
                 turn.mark_finalizable()
                 return answer_from_tool_results(
@@ -1903,6 +1973,8 @@ def run_tool_loop(
                     loop=loop_index + 1,
                     use_tool_prompt=state.used_tool_call_prompt or _is_empty_web_search_result(tool_result),
                 )
+        if offer_auto_followup:
+            continue
         if repair.shell_error_final_pending:
             turn.mark_finalizable()
             return answer_from_tool_results(
@@ -1930,6 +2002,8 @@ def run_tool_loop(
                 loop=loop_index + 1,
                 use_tool_prompt=state.used_tool_call_prompt,
             )
+    if failed_web_target is not None:
+        return web_evidence_unavailable()
     if artifact_pending_verification is not None or artifact_verification_required:
         base_result = last_result or ChatResult(
             content="",
@@ -2049,6 +2123,51 @@ def _shell_command_from_tool_call(tool_call: dict[str, object]) -> str | None:
     args = parse_tool_arguments_or_empty(function.get("arguments"))
     command = args.get("command") if isinstance(args, dict) else None
     return command if isinstance(command, str) and command.strip() else None
+
+
+def _web_call_target(tool_call: dict[str, object]) -> tuple[str, str] | None:
+    function = tool_call.get("function")
+    if not isinstance(function, dict):
+        return None
+    if function.get("name") == "fetch_url":
+        url = parse_tool_arguments_or_empty(function.get("arguments")).get("url")
+        if not isinstance(url, str):
+            return None
+        try:
+            parts = urlsplit(url)
+        except ValueError:
+            return None
+        if parts.scheme not in {"http", "https"} or not parts.hostname:
+            return None
+        return "fetch", parts._replace(netloc=parts.netloc.lower(), path=parts.path or "/", fragment="").geturl()
+    command = _shell_command_from_tool_call(tool_call)
+    if command:
+        try:
+            parts = shlex.split(command)
+        except ValueError:
+            return None
+        if len(parts) >= 2 and parts[0] == "orbit-web-search":
+            query = " ".join(" ".join(parts[1:]).split()).casefold()
+            return ("search", query) if query else None
+    return None
+
+
+def _web_evidence_available(target: tuple[str, str], execution: ToolExecution) -> bool | None:
+    if execution.terminal_outcome not in {"executed", "runtime_error"}:
+        return None
+    content = execution.result.content
+    if target[0] == "fetch" and content.startswith("url_fetch: true\nstatus: "):
+        status = fetch_url_result_status(content)
+        if status in {"http_error", "network_error", "timeout", "unsupported_content", "empty_body"}:
+            return False
+        if status == "ok":
+            return execution.terminal_outcome == "executed" and fetch_url_result_has_text(content)
+    elif target[0] == "search":
+        if content.startswith("web_search_results: true\n"):
+            return execution.terminal_outcome == "executed" and "\nresults:\n1. title: " in content
+        if content.startswith(("error: web search unavailable:", "error: web search failed after ")):
+            return False
+    return None
 
 
 def _tool_call_is_mutating(tool_call: dict[str, object]) -> bool:
