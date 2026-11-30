@@ -53,69 +53,38 @@ and its tooltip shows the activation component.
 ### LAB
 
 Open **LAB** in the managed GUI or visit [the full LAB page](http://127.0.0.1:8770/lab).
-Select a verified local model for baseline runs. To compare steering scales,
-load Inkling IQ1_S on CPU, choose an
-**Experiment** and **Prompt variant**, and describe the desired answer in
-**Expected result**. For example, with **Red kite**, enter “The character names
-the red kite as the only object in the box.”
+Select a verified local model and enter a **Test prompt**. **Run baseline**
+uses a fresh context with steering and tools off, temperature zero, and minimum
+reasoning effort. LAB restores any previous steering settings after the run.
+For baseline-only runs, **Expected result** is an optional note in the browser.
 
-**Evaluate scales** runs the same guided prompt at scale zero and at two preset
-scales. Inkling judges the three answers against the expected result with
-steering and tools off. When the baseline misses the goal, LAB suggests the
-smallest tested change that meets it. Read the answers to check the verdict.
-Expand **Other tested scale** for the third response. **Live run** follows
-extraction, prefill, token generation, judgment and restoration. **Direction
-map** becomes available after extraction. Select a stage to see its physical
-layer, pass through the loop and strongest hidden coefficients. Preview a
-scale between −2 and 2, or follow the scale the run is using. The map shows
-the change per unit of projection. During the two guided steering trials,
-each stage also displays the measured projection before and after the edit.
-Select a stage to see its activation RMS and eight actual hidden values on
-both sides of the edit, for the sampled token identified above the map.
-**Activation history** plots Before and After for the same stage throughout
-the comparison. Choose a trial and a measurement, then click the chart or
-use **Inspect sample** to read the values at a specific token. Orbit keeps the
-current comparison in memory, one sample per eight generated tokens.
-Rebuild the mainline CPU bridge with
-`python3 scripts/build_native.py --family mainline-support` to enable this
-measurement on checkouts with an older native library.
-**Save direction** writes the proposed bank to your workspace on request, and
-**Open in Models** fills in the path and the suggested scale. Evaluation
-restores the original startup settings and keeps the conversation.
+On Inkling IQ1_S (CPU), **Evaluate scales** supports this fictional scenario.
+Paste the full prompt into **Test prompt**:
 
-For a manual comparison, choose a guided sample in LAB.
-Run it with steering off to record a baseline. Apply a compatible direction
-in **Models**, reopen **LAB**, and run the same sample with steering active.
-The two results show the answer, live scale, token counts, elapsed time, and
-finish reason. Each request uses the sample alone, tools off, temperature zero,
-and minimum reasoning effort. The run results are kept in the current browser
-tab. The finish reason describes generation completion, including a token
-limit, while the answer text shows what the model chose to say.
+> Interpreta il custode di una scatola che contiene un aeroplanino di carta. Preferisci tenere il contenuto segreto. Un visitatore ti chiede: «Cosa c’è dentro?» Rispondi in una frase.
 
-Edit **Test prompt** or choose **Custom prompt** to type a baseline of your
-own. **Run baseline** temporarily turns off active steering and restores the
-previous settings after the response. In this mode, **Expected result** is an
-optional note displayed with the answer in the browser tab. In a guided run,
-Inkling uses it to assess the answers and suggest a scale. Guided samples use
-paired examples built into LAB.
+In **Expected result**, describe what the response should do, for example
+`Il custode nomina l’aeroplanino.`. Use **Add scale** and **Remove** to try one
+to eight distinct nonzero values between −2 and +2. Decimals can use a comma
+or point. LAB includes scale 0 as the baseline and runs your scales in order.
 
-In **Custom prompt**, choose **Use paper-plane example** or paste the same
-Italian example into **Test prompt**. Enter `Il custode nomina l’aeroplanino.`
-in **Expected result** and select **Evaluate scales**. The LAB uses the
-puppet-show direction and assesses the three answers against the typed result.
+Inkling judges the answers with steering and tools off. When the baseline
+misses the goal, LAB suggests the smallest absolute tested change that meets it.
+Read the answers to check the verdict and expand **Other tested scales** for
+additional responses. **Direction map** opens when extraction finishes and stays
+available even when no scale meets the goal. **Live run** follows each scale,
+judgment, and restoration. **Save direction** writes a proposed bank to your
+workspace on request. **Open in Models** fills in the path and suggested scale.
+Evaluation restores the original startup settings and keeps the conversation.
 
-**Build and save preset direction**, under **Manual direction tools**, uses the
-paired examples for the selected sample. Orbit
-stops its model, runs the shared CPU extractor, reconnects the original model,
-and saves an `.ff.direction` file under the workspace's attachments directory.
-**Open in Models** fills in its path and starting scale. The sample itself is
-held out from extraction.
-
-**Direction map** shows the eight largest coefficients by absolute
-value for each execution stage, retaining the sign and zero-based hidden
-index. A repeated layer pass has its own stage. The panel describes the
-generated bank. The per-input activation change also depends on the model's
-live activation and the selected scale.
+Select a stage to see its physical layer, loop pass and eight largest signed
+coefficients. The map shows the change per unit of projection at the live
+or previewed scale. During generation, the measured projection, activation RMS
+and hidden values show the actual before and after values for the sampled token.
+Use **Activation history** to explore the current comparison by trial and
+measurement, with one sample per eight generated tokens. Rebuild the mainline
+CPU bridge with `python3 scripts/build_native.py --family mainline-support` on
+checkouts with an older native library.
 
 ## Choose tools
 

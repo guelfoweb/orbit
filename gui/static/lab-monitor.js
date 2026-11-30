@@ -1,9 +1,9 @@
 "use strict";
 
-const LAB_STEPS = [
-  ["extract", "Extract direction"], ["baseline", "Baseline"], ["trial1", "First scale"],
-  ["trial2", "Second scale"], ["review", "Judge answers"], ["restore", "Restore model"],
-];
+const formatLabScale = scale => {
+  const magnitude = Number(Math.abs(scale).toPrecision(9));
+  return scale < 0 ? `−${magnitude}` : scale > 0 ? `+${magnitude}` : "0";
+};
 
 class OrbitLabMonitor {
   constructor(root, api) {
@@ -25,7 +25,7 @@ class OrbitLabMonitor {
       </section>
       <section class="lab-run-card" aria-label="Direction map">
         <div class="lab-card-heading"><h3>Direction map</h3><span data-lab="shape" class="dim"></span></div>
-        <p data-lab="empty" class="dim">The layer map appears when direction extraction finishes.</p>
+        <p data-lab="empty" class="dim">Select Evaluate scales to extract a direction. The map appears when extraction finishes.</p>
         <div data-lab="map" hidden>
           <div class="lab-measurement-key" data-lab="measurement-key" hidden>
             <p data-lab="measurement-status" class="dim"></p>
@@ -47,7 +47,7 @@ class OrbitLabMonitor {
             <div class="lab-projection">
               <h4 data-lab="stage-title"></h4>
               <label class="lab-follow"><input data-lab="follow" type="checkbox" checked> Follow the active scale</label>
-              <label class="lab-scale">Preview scale <input data-lab="scale" type="range" min="-2" max="2" step="0.05" value="0"><output data-lab="scale-value"></output></label>
+              <label class="lab-scale">Preview scale <input data-lab="scale" type="range" min="-2" max="2" step="any" value="0"><output data-lab="scale-value"></output></label>
               <p data-lab="scale-source" class="dim"></p>
               <p data-lab="projection" class="lab-projection-value"></p>
               <p class="dim">At 100% the directional component is unchanged. At 0% it is removed. Negative values reverse it.</p>
@@ -126,10 +126,16 @@ class OrbitLabMonitor {
     const {steps, activity, count, elapsed, progress} = this.nodes;
     const trace = this.trace;
     const step = trace?.step ?? "idle";
-    if (this.lastStep !== step) {
+    if (this.lastStep !== step || this.lastRun !== trace?.id) {
       this.lastStep = step;
-      const active = LAB_STEPS.findIndex(([id]) => id === step);
-      steps.replaceChildren(...LAB_STEPS.map(([id, title], index) => {
+      this.lastRun = trace?.id;
+      const phases = trace ? [
+        ["extract", "Extract direction"], ["baseline", "Baseline"],
+        ...trace.scales.map((scale, index) => [`trial${index + 1}`, `Scale ${formatLabScale(scale)}`]),
+        ["review", "Judge answers"], ["restore", "Restore model"],
+      ] : [];
+      const active = phases.findIndex(([id]) => id === step);
+      steps.replaceChildren(...phases.map(([id, title], index) => {
         const item = document.createElement("li");
         item.textContent = title;
         if (id === step) item.setAttribute("aria-current", "step");
@@ -235,7 +241,7 @@ class OrbitLabMonitor {
     this.lastStage = stage;
     this.lastScale = selected;
     const multiplier = Math.round((1 - selected) * 100);
-    this.nodes["scale-value"].value = selected.toFixed(2);
+    this.nodes["scale-value"].value = formatLabScale(selected);
     this.nodes["stage-title"].textContent = this.stageLabel(stage);
     projection.textContent = `${multiplier}% of the original projection`;
     stages.querySelectorAll("button").forEach(button => button.setAttribute("aria-pressed", String(Number(button.dataset.stage) === stage.index)));

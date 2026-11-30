@@ -96,9 +96,9 @@ if str(_SRC) not in sys.path:
     sys.path.insert(0, str(_SRC))
 
 if __package__:
-    from .model_lab import LAB_EXPERIMENTS, LabDirectionDraft, LabExperiment, LabTrace, direction_inspection, goal_review_prompt, goal_verdicts
+    from .model_lab import LAB_EXPERIMENTS, MAX_LAB_SCALES, LabDirectionDraft, LabExperiment, LabTrace, direction_inspection, goal_review_prompt, goal_verdicts, parse_lab_scales
 else:
-    from model_lab import LAB_EXPERIMENTS, LabDirectionDraft, LabExperiment, LabTrace, direction_inspection, goal_review_prompt, goal_verdicts
+    from model_lab import LAB_EXPERIMENTS, MAX_LAB_SCALES, LabDirectionDraft, LabExperiment, LabTrace, direction_inspection, goal_review_prompt, goal_verdicts, parse_lab_scales
 
 from orbit.reasoning import parse_reasoning_effort  # noqa: E402
 from orbit.native_llama.lab_activations import DIGEST_ENV, PAPER_PLANE_PROMPT, request_digest  # noqa: E402
@@ -1797,7 +1797,7 @@ class GuiRequestHandler(BaseHTTPRequestHandler):
                         "samples": [{"title": title, "prompt": prompt} for title, prompt in experiment.samples()],
                     }
                     for key, experiment in LAB_EXPERIMENTS.items()
-                ], "paper_plane_prompt": PAPER_PLANE_PROMPT})
+                ], "paper_plane_prompt": PAPER_PLANE_PROMPT, "max_scales": MAX_LAB_SCALES})
         elif path == "/api/lab/progress":
             if self._api_guard():
                 trace = self.server.state.lab_trace
@@ -2062,14 +2062,14 @@ class GuiRequestHandler(BaseHTTPRequestHandler):
 
     def _handle_lab(self, state: GuiState, *, build: bool, evaluate: bool = False) -> None:
         payload = self._read_json_body() or {}
-        name = payload.get("experiment")
+        variant = payload.get("variant", 0)
+        custom = variant == "custom"
+        name = payload.get("experiment", "toy-dialogue" if custom else None)
         experiment = LAB_EXPERIMENTS.get(name) if isinstance(name, str) else None
         if experiment is None:
             self._send_json({"error": "Choose a LAB experiment."}, status=400)
             return
-        variant = payload.get("variant", 0)
         samples = experiment.samples()
-        custom = variant == "custom"
         if custom:
             if build:
                 self._send_json({"error": "Choose a guided prompt variant for directional steering."}, status=400)
@@ -2094,6 +2094,12 @@ class GuiRequestHandler(BaseHTTPRequestHandler):
         if evaluate and (not isinstance(goal, str) or not goal.strip() or len(goal) > 800 or "\x00" in goal):
             self._send_json({"error": "Enter an expected result of 1 to 800 characters."}, status=400)
             return
+        if evaluate:
+            try:
+                scales = parse_lab_scales(payload["scales"]) if "scales" in payload else experiment.trial_scales()
+            except ValueError as exc:
+                self._send_json({"error": str(exc)}, status=400)
+                return
         if not state.busy.acquire(blocking=False):
             self._send_json({"error": "Wait for the current response to finish."}, status=409)
             return
@@ -2110,7 +2116,7 @@ class GuiRequestHandler(BaseHTTPRequestHandler):
             model = Path(model_path) if isinstance(model_path, str) and model_path else None
             if evaluate:
                 state.lab_direction_draft = None
-                trace = state.lab_trace = LabTrace()
+                trace = state.lab_trace = LabTrace(scales)
                 try:
                     result = self._evaluate_lab_goal(state, name, experiment, prompt, goal.strip(), trace, model)
                 except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired):
@@ -2211,7 +2217,7 @@ class GuiRequestHandler(BaseHTTPRequestHandler):
             candidates = [replace(ModelLaunch.parse(
                 {**neutral.payload(), "direction_file": str(output), "direction_scale": scale},
                 workdir=state.workdir, model_id=IQ1S_TRIAL_ID, accelerator="cpu"), lab_activation_digest=digest)
-                          for scale in experiment.trial_scales()]
+                          for scale in trace.scales]
             trials = []
             try:
                 trials.append(run("baseline", neutral, prompt))
