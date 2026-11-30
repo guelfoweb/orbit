@@ -356,8 +356,10 @@ A separate GPU prefill checkpoint is available only by explicit opt-in with
 ctx8192, threads1/1, batch256, ubatch128, None effort, thinking off, full offload
 and MTP off. It can reuse an exact 1024-token prefix in the same bound context,
 using one checkpoint capped at 256 MiB. First/short requests remain cold.
-The retained GPU observation is for the private, manually approved IQ3 runtime,
-not a qualification of Q4 GPU reuse. See the [GPU checkpoint contract](docs/MODEL_RESEARCH_QUALIFICATION.md#experimental-intel-gpu-checkpoint).
+With the registered Inkling UD-IQ1_S, Intel GPU also supports native AUTO tool
+calling at None effort. The same opt-in enables its separate 768-token AUTO
+checkpoint on Vulkan. The retained 1024-token GPU observation covers the
+private IQ3 runtime. See the [GPU checkpoint contract](docs/MODEL_RESEARCH_QUALIFICATION.md#experimental-intel-gpu-checkpoint).
 
 The Vulkan source is a hash-bound overlay on the mainline source, with its own
 build directory, libraries, source and patchset identities. CPU sources and

@@ -314,6 +314,14 @@ it does not enable IQ3 in the published registry or resume its stopped
 24-intent gate. Native comparisons and local GUI evidence are retained under
 `workdir/diag/intel_gpu_tuning_2/`.
 
+
+The verified IQ1_S native AUTO path uses the same Vulkan layout and opt-in.
+It captures a 768-token base checkpoint followed by an eligible recent decode
+boundary up to token 1024, with a combined 384 MiB bound. The key distinguishes
+this path from CPU AUTO and from the 1024-token GPU CHAT checkpoint. The GPU
+uses its standard prefill step. Selecting Intel GPU makes the native AUTO
+catalog available at None effort independently of the checkpoint opt-in.
+
 ## GUI conversation turn ownership
 
 `ChatRuntime` accepts an optional keyword-only `user_turn_namespace` containing

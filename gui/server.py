@@ -741,7 +741,8 @@ def discover_model_rows(models_dir: Path | None = None) -> list[dict[str, Any]]:
             ready = any((folder / runtime_library_filename("llama")).is_file()
                         for folder in (family.root / "lib", family.root / "build/llama.cpp/bin"))
         gpu_ready = False
-        if row.model_id and row.model_id != IQ1S_TRIAL_ID and get_manifest(row.model_id).native_family == 'mainline-support':
+        cpu_only_trial = IQ1S_TRIAL_ENABLED and row.model_id == IQ1S_TRIAL_ID
+        if row.model_id and not cpu_only_trial and get_manifest(row.model_id).native_family == 'mainline-support':
             gpu = native_family('mainline-vulkan')
             gpu_ready = any(all((folder / name).is_file() for name in
                 ('libllama.so', 'libggml-vulkan.so', 'liborbit-chat-bridge.so.identity.json'))

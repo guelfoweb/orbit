@@ -5,7 +5,8 @@ from unittest.mock import Mock, patch
 from tests import test_aligned_prefix_cache as fixtures
 from orbit.native_llama.aligned_prefix_cache import gpu_enabled, gpu_config, qualified_config, AlignedPrefixCache
 from orbit.native_llama.client import NativeLlamaClient, NativeClientConfig
-from orbit.native_llama.model_profiles import INKLING2_PROFILE_ID
+from orbit.native_llama.model_profiles import INKLING2_IQ1S_PROFILE_ID, INKLING2_PROFILE_ID
+from orbit.runtime.native_auto import SYSTEM_PROMPT
 
 class GPUPrefixCacheTests(unittest.TestCase):
     def setUp(self):
@@ -22,6 +23,21 @@ class GPUPrefixCacheTests(unittest.TestCase):
         c._reset_generation=0;c._model_metadata_identity={'architecture':'inkling2_loop'}
         c._qwen_backend_build_identity=Mock(return_value='llama-build')
         return c
+
+    def test_iq1_native_auto_checkpoint_requires_vulkan_opt_in(self):
+        client = self.client()
+        client.model_profile.profile_id = INKLING2_IQ1S_PROFILE_ID
+        client._session.prompt_cache_mode = "tools:thinking=off"
+        messages = [{"role": "system", "content": SYSTEM_PROMPT}, {"role": "user", "content": "Hello."}]
+        self.assertTrue(client._inkling_auto_prefill_eligible(False, messages))
+        self.assertEqual(client._aligned_prefix_store().prefix_tokens, 768)
+        with patch.dict("os.environ", {"ORBIT_GPU_ALIGNED_PREFIX_REUSE": "0"}):
+            self.assertFalse(client._inkling_auto_prefill_eligible(False, messages))
+        with patch.dict("os.environ", {"ORBIT_ALIGNED_PREFIX_REUSE": "0"}):
+            self.assertFalse(client._inkling_auto_prefill_eligible(False, messages))
+        self.assertFalse(client._inkling_auto_prefill_eligible(False, messages[1:]))
+        client._gpu_prefix_backend_identity = None
+        self.assertFalse(client._inkling_auto_prefill_eligible(False, messages))
 
     def test_gpu_has_separate_exact_layout(self):
         c=self.client();self.assertTrue(gpu_config(c.config));self.assertFalse(qualified_config(c.config))
