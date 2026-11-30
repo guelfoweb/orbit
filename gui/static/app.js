@@ -10,11 +10,15 @@ let reasoningRequired=false, backendThinking=false, effortSupported=false, setti
 let uploads=[], uploading=false, panelEpoch=0, recentEpoch=0, recentStamp=null;
 let toolChoices = {};
 const LAB_MODEL = "inkling2-mini-ud-iq1-s";
-const labReady = () => currentModelId === LAB_MODEL && currentAccelerator === "cpu" && connected && canDisconnect;
+const labReady = () => connected && canDisconnect;
+const labSteeringReady = () => labReady() && currentModelId === LAB_MODEL && currentAccelerator === "cpu";
 const labResults = new Map();
 const labFiles = new Map();
 const labVariants = new Map();
 let labCustomDraft = "";
+let labGoal = "";
+let labComparison = null;
+let repaintLab = null;
 let labSelection = null;
 let currentSteering = null;
 const busy = () => localBusy || remoteBusy || switching || settingsSaving || uploading;
@@ -66,13 +70,16 @@ function syncControls() {
   }
   els.panelContent.querySelectorAll(".model-row").forEach(syncModelRow);
   const customLabPrompt = $("lab-variant")?.value === "custom";
-  els.panelContent.querySelectorAll("[data-lab-action]").forEach(el => {
-    el.disabled = locked || !labReady() || (customLabPrompt &&
-      (el.id === "lab-build" || Boolean(currentSteering) || !$("lab-prompt").value.trim()));
-  });
-  for (const id of ["lab-experiment","lab-variant","lab-prompt"]) {
+  if ($("lab-run")) $("lab-run").disabled = locked || !labReady() ||
+    (customLabPrompt && (Boolean(currentSteering) || !$("lab-prompt").value.trim()));
+  if ($("lab-build")) $("lab-build").disabled = locked || !labSteeringReady() || customLabPrompt;
+  if ($("lab-evaluate")) $("lab-evaluate").disabled = locked || !labSteeringReady() || customLabPrompt || !labGoal.trim();
+  if ($("lab-load")) $("lab-load").disabled = locked || $("lab-load").dataset.unavailable === "true" ||
+    !$("lab-model").value || (labReady() && currentModelId === $("lab-model").value && currentAccelerator === "cpu");
+  for (const id of ["lab-experiment","lab-variant","lab-prompt","lab-model"]) {
     if ($(id)) $(id).disabled = locked;
   }
+  if ($("lab-goal")) $("lab-goal").disabled = locked || customLabPrompt;
   if ($("lab-requirement")) $("lab-requirement").hidden = labReady();
   if ($("lab-run")) $("lab-run").textContent = currentSteering && !customLabPrompt ? "Run steered sample" : "Run baseline";
   if ($("lab-custom-help")) $("lab-custom-help").hidden = !customLabPrompt;
@@ -419,25 +426,38 @@ async function showLab() {
   const epoch = ++panelEpoch;
   openPanel("LAB","<p class='dim'>Reading experiments…</p>");
   try {
-    const data = await api("/api/lab");
+    const [data, registry] = await Promise.all([api("/api/lab"), api("/api/models")]);
     if (epoch !== panelEpoch) return;
     const experiments = new Map(data.experiments.map(item => [item.id,item]));
     labSelection = experiments.has(labSelection) ? labSelection : experiments.keys().next().value;
-    openPanel("LAB",`<p id="lab-requirement" class="notice-banner">Load Inkling IQ1_S on CPU from Models.</p>
+    const models = new Map(registry.models.filter(model => model.selectable && model.model_id)
+      .map(model => [model.model_id, model.model]));
+    openPanel("LAB",`<div class="lab-controls">
+        <label>Model<select id="lab-model"><option value="">Choose a local model</option>${[...models].map(([id, title]) =>
+          `<option value="${esc(id)}">${esc(title)}</option>`).join("")}</select></label>
+        <button id="lab-load" data-unavailable="${!registry.can_switch}">Load on CPU</button>
+        <button id="lab-models" data-action-lock>Models</button>
+      </div>
+      <p id="lab-requirement" class="notice-banner">Load a verified model to run a baseline.</p>
       <div class="lab-controls">
         <label>Experiment<select id="lab-experiment">${data.experiments.map(item =>
           `<option value="${esc(item.id)}">${esc(item.title)}</option>`).join("")}</select></label>
         <label>Prompt variant<select id="lab-variant"></select></label>
-        <button id="lab-run" class="primary" data-lab-action>Run baseline</button>
-        <button id="lab-build" data-lab-action>Build FFN direction</button>
-        <button id="lab-models">Models</button>
+        <button id="lab-run">Run baseline</button>
+        <button id="lab-build">Build FFN direction</button>
       </div>
       <p id="lab-active-scale" class="dim"></p>
-      <p class="dim">Run once with steering off, then apply a direction in Models and run again. Applying starts a new chat. LAB runs use a fresh context, tools off, minimum reasoning effort, and temperature 0.</p>
       <h3><label for="lab-prompt">Test prompt</label></h3>
       <textarea id="lab-prompt" class="lab-prompt" rows="4" maxlength="2000" aria-describedby="lab-custom-help"></textarea>
       <p id="lab-custom-help" class="dim" hidden>Custom prompts run with steering off. Set the scale to 0 in Models to run the baseline.</p>
+      <div class="lab-goal">
+        <h3><label for="lab-goal">Expected result</label></h3>
+        <textarea id="lab-goal" class="lab-prompt" rows="2" maxlength="800" aria-describedby="lab-goal-help" placeholder="Describe what the answer should do"></textarea>
+        <p id="lab-goal-help" class="dim">For guided prompts on Inkling IQ1_S (CPU), LAB compares scale 0 and two active scales. Inkling judges the answers with steering and tools off.</p>
+        <button id="lab-evaluate" class="primary">Evaluate scales</button>
+      </div>
       <p id="lab-feedback" role="status" aria-live="polite"></p>
+      <div id="lab-comparison" hidden></div>
       <div id="lab-file" class="lab-file" hidden></div>
       <details id="lab-inspection" class="lab-inspection" hidden>
         <summary>Inspect FFN direction</summary>
@@ -455,6 +475,11 @@ async function showLab() {
     const select = $("lab-experiment");
     const variant = $("lab-variant");
     const prompt = $("lab-prompt");
+    const goal = $("lab-goal");
+    const model = $("lab-model");
+    goal.value = labGoal;
+    if (models.has(currentModelId)) model.value = currentModelId;
+    model.onchange = syncControls;
     const renderResult = (id, result) => {
       const node = $(id);
       node.replaceChildren();
@@ -486,7 +511,7 @@ async function showLab() {
       }));
       variant.add(new Option("Custom prompt","custom"));
       variant.value = String(selected);
-      const saved = labResults.get(custom ? "custom" : `${labSelection}:${selected}`) || {};
+      const saved = labResults.get(resultKey(labSelection, selected)) || {};
       const result = custom && saved.draft !== labCustomDraft ? {} : saved;
       const bank = custom ? null : labFiles.get(labSelection);
       const direction = bank?.direction;
@@ -506,7 +531,7 @@ async function showLab() {
         path.textContent = direction.path;
         const use = document.createElement("button");
         use.textContent = "Open in Models";
-        use.onclick = () => { if (!busy()) void showModels(direction.path,experiment.scale); };
+        use.onclick = () => { if (!busy()) void showModels(direction.path, bank.scale ?? experiment.scale); };
         use.dataset.actionLock = "";
         file.append(path,use);
       }
@@ -527,7 +552,55 @@ async function showLab() {
         };
         stage.onchange();
       }
+      renderComparison();
       syncControls();
+    };
+    const resultKey = (experiment, selected) => `${currentModelId}:${currentAccelerator}:${selected === "custom" ? selected : `${experiment}:${selected}`}`;
+    const renderComparison = () => {
+      const container = $("lab-comparison");
+      container.replaceChildren();
+      const selected = labVariants.get(labSelection) ?? 0;
+      const comparison = labComparison;
+      container.hidden = !comparison || !labSteeringReady() || selected === "custom" ||
+        comparison.experiment !== labSelection || comparison.variant !== selected || comparison.goal !== labGoal.trim();
+      if (container.hidden) return;
+      const {trials, verdicts, recommendation} = comparison.result;
+      const summary = document.createElement("p");
+      summary.className = "notice-banner";
+      summary.textContent = recommendation ? `Suggested scale ${recommendation.scale}. This is the smallest tested change that met your expected result.` :
+        verdicts[0] === true ? "The baseline already meets your expected result." :
+        verdicts.includes(null) ? "The comparison was inconclusive. Check the answers or make the expected result more specific." :
+        "None of the tested scales met your expected result.";
+      container.append(summary);
+      const results = document.createElement("div");
+      results.className = "lab-results lab-trials";
+      trials.forEach((trial, index) => {
+        const section = document.createElement("section");
+        const title = document.createElement("h3");
+        const verdict = verdicts[index];
+        title.textContent = verdict === null ? "Inconclusive" : verdict ? "Goal met" : "Goal unmet";
+        const answer = document.createElement("div");
+        answer.id = `lab-trial-${index}`;
+        section.append(title, answer);
+        results.append(section);
+      });
+      container.append(results);
+      trials.forEach((trial, index) => renderResult(`lab-trial-${index}`, trial));
+      if (recommendation && !comparison.saved) {
+        const save = document.createElement("button");
+        save.textContent = "Save direction";
+        save.dataset.actionLock = "";
+        save.onclick = async () => {
+          if (busy()) return;
+          await labAction("Saving the direction…", async () => {
+            const bank = await api("/api/lab/save", {draft:recommendation.draft});
+            labFiles.set(comparison.experiment, bank);
+            comparison.saved = true;
+            return "Direction saved.";
+          });
+        };
+        container.append(save);
+      }
     };
     select.onchange = () => { labSelection = select.value; $("lab-feedback").textContent=""; render(); };
     variant.onchange = () => {
@@ -538,7 +611,7 @@ async function showLab() {
     };
     prompt.oninput = () => {
       labCustomDraft = prompt.value;
-      labResults.delete("custom");
+      labResults.delete(resultKey(labSelection, "custom"));
       $("lab-feedback").textContent = "";
       if (variant.value !== "custom") {
         labVariants.set(labSelection, "custom");
@@ -548,35 +621,22 @@ async function showLab() {
         syncControls();
       }
     };
+    goal.oninput = () => { labGoal = goal.value; $("lab-feedback").textContent = ""; renderComparison(); syncControls(); };
     $("lab-models").onclick = () => { if (!busy()) void showModels(); };
-    const run = async build => {
-      if (busy() || !labReady()) return;
-      const experiment = labSelection;
-      const selected = labVariants.get(experiment) ?? 0;
-      const custom = selected === "custom";
-      if (custom && (build || currentSteering || !labCustomDraft.trim())) return;
-      const payload = {experiment,variant:selected,...(custom ? {prompt:labCustomDraft} : {})};
+    const labAction = async (message, action) => {
       const feedback = $("lab-feedback");
       localBusy = true;
       syncControls();
-      feedback.textContent = build ? "Capturing FFN activations and reconnecting the model…" : "Running the sample…";
+      feedback.textContent = message;
       try {
-        const result = await api(build ? "/api/lab/build" : "/api/lab/run",payload);
-        const currentDraft = custom && payload.prompt === labCustomDraft;
-        if (build) labFiles.set(experiment,result);
-        else if (!custom || currentDraft) {
-          const key = custom ? "custom" : `${experiment}:${selected}`;
-          const entry = labResults.get(key) || {};
-          if (custom) entry.draft = payload.prompt;
-          entry[result.steering ? "active" : "baseline"] = result;
-          labResults.set(key,entry);
-        }
+        const done = await action();
+        await refreshStatus();
         if (epoch === panelEpoch) {
-          feedback.textContent = build ? "FFN direction saved." : "Sample recorded.";
+          feedback.textContent = done;
           render();
-        } else if (currentDraft && $("lab-variant")?.value === "custom") {
-          renderResult("lab-baseline", result);
-          $("lab-feedback").textContent = "Sample recorded.";
+        } else if ($("lab-feedback") && repaintLab) {
+          repaintLab();
+          $("lab-feedback").textContent = done;
         }
       } catch (error) {
         if (epoch === panelEpoch) feedback.textContent = error.message;
@@ -587,8 +647,51 @@ async function showLab() {
         syncControls();
       }
     };
+    const run = async build => {
+      if (busy() || !labReady()) return;
+      const experiment = labSelection;
+      const selected = labVariants.get(experiment) ?? 0;
+      const custom = selected === "custom";
+      if (custom && (build || currentSteering || !labCustomDraft.trim())) return;
+      const payload = {experiment,variant:selected,...(custom ? {prompt:labCustomDraft} : {})};
+      const key = resultKey(experiment, selected);
+      await labAction(build ? "Capturing FFN activations and reconnecting the model…" : "Running the sample…", async () => {
+        const result = await api(build ? "/api/lab/build" : "/api/lab/run", payload);
+        if (build) labFiles.set(experiment,result);
+        else if (!custom || payload.prompt === labCustomDraft) {
+          const entry = labResults.get(key) || {};
+          if (custom) entry.draft = payload.prompt;
+          entry[result.steering ? "active" : "baseline"] = result;
+          labResults.set(key,entry);
+        }
+        return build ? "FFN direction saved." : "Sample recorded.";
+      });
+    };
+    $("lab-load").onclick = () => {
+      if (busy()) return;
+      void labAction("Loading the selected model. This starts a new chat…", async () => {
+        await api("/api/model", {model_id:model.value, accelerator:"cpu"});
+        clearTranscript();
+        return "Model loaded.";
+      });
+    };
+    $("lab-evaluate").onclick = () => {
+      if (busy() || !labSteeringReady()) return;
+      const experiment = labSelection;
+      const selected = labVariants.get(experiment) ?? 0;
+      const expected = labGoal.trim();
+      if (selected === "custom" || !expected) return;
+      labComparison = null;
+      renderComparison();
+      void labAction("Testing three scales and comparing answers. This may take several minutes…", async () => {
+        const result = await api("/api/lab/evaluate", {experiment, variant:selected, expected_result:expected});
+        labComparison = {experiment, variant:selected, goal:expected, result};
+        return "Comparison finished.";
+      });
+    };
     $("lab-run").onclick = () => void run(false);
     $("lab-build").onclick = () => void run(true);
+    repaintLab = render;
     render();
   } catch (error) {
     if (epoch === panelEpoch) panelError("LAB",error);

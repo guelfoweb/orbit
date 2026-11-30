@@ -49,6 +49,7 @@ import time
 import urllib.request
 from dataclasses import dataclass, replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from io import BytesIO
 from pathlib import Path
 from typing import Any
 
@@ -73,13 +74,13 @@ class AdoptedServerError(RuntimeError):
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 if __package__:
-    from .model_lab import LAB_EXPERIMENTS, direction_inspection
+    from .model_lab import LAB_EXPERIMENTS, LabDirectionDraft, LabExperiment, direction_inspection, goal_review_prompt, goal_verdicts
     from .model_launch import ModelLaunch, available_threads, cgroup_memory_budget, cpu_model_memory_error, release_model_pages, steering_supported
     from .runtime_bundle import ACTIVE_ROOT, verify as _verify_runtime, runtime_environment
     from .source_links import current_source_links, clean_source_links, clean_search_results, search_result_links
     from .workspace_upload import AttachmentTooLarge, import_direction_stream, import_document, import_document_stream
 else:
-    from model_lab import LAB_EXPERIMENTS, direction_inspection
+    from model_lab import LAB_EXPERIMENTS, LabDirectionDraft, LabExperiment, direction_inspection, goal_review_prompt, goal_verdicts
     from model_launch import ModelLaunch, available_threads, cgroup_memory_budget, cpu_model_memory_error, release_model_pages, steering_supported
     from runtime_bundle import ACTIVE_ROOT, verify as _verify_runtime, runtime_environment
     from source_links import current_source_links, clean_source_links, clean_search_results, search_result_links
@@ -774,17 +775,36 @@ class ServerManager:
             self._expected_launch = None
             self.unloaded = True
 
-    def lab_model_props(self) -> dict[str, Any]:
+    def lab_model_props(self, *, require_steering: bool = True) -> dict[str, Any]:
         if not self.manages or self.adopted or not self._owns_listener():
-            raise ValueError("Load Inkling IQ1_S on CPU from Models to use LAB.")
+            raise ValueError("Load a model in this GUI to use LAB.")
         props = self._read_props()
-        if (not self._owns_listener() or props.get("model_id") != IQ1S_TRIAL_ID
+        if not self._owns_listener():
+            raise ValueError("LAB requires a GUI-managed model.")
+        if require_steering and (props.get("model_id") != IQ1S_TRIAL_ID
                 or (props.get("acceleration") or {}).get("active") != "cpu"
                 or not steering_supported(IQ1S_TRIAL_ID)):
-            raise ValueError("LAB requires a GUI-managed Inkling IQ1_S on CPU.")
+            raise ValueError("Steering experiments require a GUI-managed Inkling IQ1_S on CPU.")
+        if not require_steering and (props.get("model_compatibility") or {}).get("verified") is not True:
+            raise ValueError("Load a verified model to run a LAB baseline.")
         if props.get("in_flight") is not False:
             raise ValueError("Wait for the current response to finish.")
         return props
+
+    def lab_selection(self) -> tuple[list[str], ModelLaunch | None]:
+        with self._lock:
+            props = self.lab_model_props()
+            launch = self._expected_launch
+            flags = launch.flags() if launch is not None else []
+            selection = list(self._expected_selection)
+            if flags and selection[-len(flags):] != flags:
+                raise ValueError("Could not verify the current model configuration.")
+            base = selection[:-len(flags)] if flags else selection
+            if (base[:2] != ["--model-id", IQ1S_TRIAL_ID]
+                    or set((*base, *self.server_args)) & {"--dir-steering-file", "--dir-steering-scale"}
+                    or "directional_steering" not in props or not (launch or ModelLaunch()).matches(props)):
+                raise ValueError("Load Inkling IQ1_S on CPU using Models to evaluate steering scales.")
+            return base, launch
 
     def capture_lab_direction(self, target: Path, contrast: Path, output: Path, models_dir: Path | None) -> None:
         """Run the standard extractor between two launches of the same model."""
@@ -908,6 +928,7 @@ class GuiState:
         self.abort_event = threading.Event()
         self.script_lock = threading.Lock()
         self.script_approval = None
+        self.lab_direction_draft: LabDirectionDraft | None = None
 
     # -- server ----------------------------------------------------------
 
@@ -1847,8 +1868,12 @@ class GuiRequestHandler(BaseHTTPRequestHandler):
             self._handle_disconnect(state)
             return
 
-        if path in ("/api/lab/run", "/api/lab/build"):
-            self._handle_lab(state, build=path.endswith("/build"))
+        if path in ("/api/lab/run", "/api/lab/build", "/api/lab/evaluate"):
+            self._handle_lab(state, build=path.endswith("/build"), evaluate=path.endswith("/evaluate"))
+            return
+
+        if path == "/api/lab/save":
+            self._save_lab_direction(state)
             return
 
         if path == "/api/model":
@@ -1983,7 +2008,7 @@ class GuiRequestHandler(BaseHTTPRequestHandler):
 
     # -- model switching ------------------------------------------------------
 
-    def _handle_lab(self, state: GuiState, *, build: bool) -> None:
+    def _handle_lab(self, state: GuiState, *, build: bool, evaluate: bool = False) -> None:
         payload = self._read_json_body() or {}
         name = payload.get("experiment")
         experiment = LAB_EXPERIMENTS.get(name) if isinstance(name, str) else None
@@ -1994,8 +2019,8 @@ class GuiRequestHandler(BaseHTTPRequestHandler):
         samples = experiment.samples()
         custom = variant == "custom"
         if custom:
-            if build:
-                self._send_json({"error": "Choose a preset variant to build a direction."}, status=400)
+            if build or evaluate:
+                self._send_json({"error": "Choose a guided prompt variant for directional steering."}, status=400)
                 return
             prompt = payload.get("prompt")
             if not isinstance(prompt, str) or not prompt.strip() or len(prompt) > 2000 or "\x00" in prompt:
@@ -2007,19 +2032,26 @@ class GuiRequestHandler(BaseHTTPRequestHandler):
                 self._send_json({"error": "Choose a prompt variant for this experiment."}, status=400)
                 return
             _, prompt = samples[variant]
+        goal = payload.get("expected_result")
+        if evaluate and (not isinstance(goal, str) or not goal.strip() or len(goal) > 800 or "\x00" in goal):
+            self._send_json({"error": "Enter an expected result of 1 to 800 characters."}, status=400)
+            return
         if not state.busy.acquire(blocking=False):
             self._send_json({"error": "Wait for the current response to finish."}, status=409)
             return
         try:
             try:
-                props = state.manager.lab_model_props()
+                props = state.manager.lab_model_props(require_steering=build or evaluate)
             except ValueError as exc:
                 self._send_json({"error": str(exc)}, status=409)
                 return
             if custom and ("directional_steering" not in props or props["directional_steering"] is not None):
                 self._send_json({"error": "Set steering to 0 in Models to run a custom prompt."}, status=409)
                 return
-            if build:
+            if evaluate:
+                state.lab_direction_draft = None
+                self._send_json(self._evaluate_lab_goal(state, name, experiment, prompt, goal.strip()))
+            elif build:
                 with tempfile.TemporaryDirectory(prefix="orbit-lab-") as sandbox:
                     directory = Path(sandbox)
                     target, contrast = experiment.write_examples(directory)
@@ -2031,31 +2063,106 @@ class GuiRequestHandler(BaseHTTPRequestHandler):
                                                         stream, output.stat().st_size)
                 self._send_json({"direction": built, "inspection": inspection})
             else:
-                backend = LlamaServerBackend(base_url=state.manager.base_url, timeout=120, thinking=False)
-                backend.reasoning_effort = "none"
-                runtime = ChatRuntime(backend=backend)
-                start = time.monotonic()
-                result = runtime.ask_chat(prompt, temperature=0.0, max_tokens=480,
-                                          on_final_delta=lambda _text: None)
-                launch = state.manager.active_launch_options()
-                self._send_json({
-                    "prompt": prompt, "answer": result.content,
-                    "finish_reason": result.finish_reason, "elapsed": round(time.monotonic() - start, 2),
-                    "steering": props.get("directional_steering"),
-                    "prompt_tokens": result.prompt_tokens, "completion_tokens": result.completion_tokens,
-                    "configuration": {
-                        **{key: props.get(key) for key in (
-                            "model_path", "ctx_size", "native_threads", "native_threads_batch",
-                            "batch_size", "ubatch_size", "orbit_build",
-                        )},
-                        "repack": props.get("cpu_repack", launch.get("repack")),
-                    },
-                })
+                self._send_json(self._run_lab_prompt(state.manager, props, prompt))
         except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as exc:
             self._send_json({"error": str(exc)}, status=500)
         finally:
-            if build:
+            if build or evaluate:
                 state._context_cache = (None, None)
+            state.busy.release()
+
+    def _run_lab_prompt(self, manager: ServerManager, props: dict, prompt: str) -> dict:
+        backend = LlamaServerBackend(base_url=manager.base_url, timeout=120, thinking=False)
+        if "none" in props.get("reasoning_effort_levels", []):
+            backend.reasoning_effort = "none"
+        runtime = ChatRuntime(backend=backend)
+        start = time.monotonic()
+        result = runtime.ask_chat(prompt, temperature=0.0, max_tokens=480, on_final_delta=lambda _text: None)
+        return {
+            "prompt": prompt, "answer": result.content, "finish_reason": result.finish_reason,
+            "elapsed": round(time.monotonic() - start, 2), "steering": props.get("directional_steering"),
+            "prompt_tokens": result.prompt_tokens, "completion_tokens": result.completion_tokens,
+            "configuration": {
+                **{key: props.get(key) for key in (
+                    "model_path", "ctx_size", "native_threads", "native_threads_batch",
+                    "batch_size", "ubatch_size", "orbit_build",
+                )},
+                "repack": props.get("cpu_repack", manager.active_launch_options().get("repack")),
+            },
+        }
+
+    def _evaluate_lab_goal(self, state: GuiState, name: str, experiment: LabExperiment, prompt: str, goal: str) -> dict:
+        manager = state.manager
+        base, original = manager.lab_selection()
+        neutral = replace(original or ModelLaunch(), direction_file=None, direction_scale=None,
+                          direction_sha256=None, direction_component=None, direction_bytes=None)
+
+        def select(launch: ModelLaunch | None) -> dict:
+            expected = launch or ModelLaunch()
+            if not manager.matches_loaded(IQ1S_TRIAL_ID, None, "cpu", launch=expected):
+                if not manager.restart(base, launch=launch):
+                    raise RuntimeError("Could not reconnect the model for the LAB comparison.")
+            props = manager.lab_model_props()
+            if "directional_steering" not in props or not expected.matches(props):
+                raise RuntimeError("LAB could not verify the active steering settings.")
+            return props
+
+        with tempfile.TemporaryDirectory(prefix="orbit-lab-") as sandbox:
+            directory = Path(sandbox)
+            target, contrast = experiment.write_examples(directory)
+            output = directory / "bank.direction"
+            manager.capture_lab_direction(target, contrast, output, state.models_dir)
+            candidates = [ModelLaunch.parse({**neutral.payload(), "direction_file": str(output), "direction_scale": scale},
+                                            workdir=state.workdir, model_id=IQ1S_TRIAL_ID, accelerator="cpu")
+                          for scale in experiment.trial_scales()]
+            trials = []
+            try:
+                trials.append(self._run_lab_prompt(manager, select(neutral), prompt))
+                for launch in candidates:
+                    trials.append(self._run_lab_prompt(manager, select(launch), prompt))
+                if any(trial["configuration"] != trials[0]["configuration"] for trial in trials[1:]):
+                    raise RuntimeError("The model configuration changed during the comparison.")
+                review = self._run_lab_prompt(manager, select(neutral), goal_review_prompt(prompt, goal, trials))
+            finally:
+                try:
+                    select(original)
+                except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as exc:
+                    # A failed restart may have relaunched the preceding trial.
+                    # Never leave that configuration active for regular chat.
+                    try:
+                        manager.disconnect_owned()
+                    except AdoptedServerError:
+                        pass
+                    raise RuntimeError("Could not restore the original model settings. Load the model again.") from exc
+
+            verdicts, winner = goal_verdicts(trials, review)
+            recommendation = None
+            if winner is not None:
+                winning_launch = candidates[winner - 1]
+                draft = LabDirectionDraft(uuid.uuid4().hex, name, winning_launch.direction_scale, winning_launch.direction_bytes)
+                state.lab_direction_draft = draft
+                recommendation = {"draft": draft.id, "scale": draft.scale}
+            return {"trials": trials, "verdicts": verdicts, "recommendation": recommendation}
+
+    def _save_lab_direction(self, state: GuiState) -> None:
+        key = (self._read_json_body() or {}).get("draft")
+        if not state.busy.acquire(blocking=False):
+            self._send_json({"error": "Wait for the current response to finish."}, status=409)
+            return
+        try:
+            draft = state.lab_direction_draft
+            if draft is None or key != draft.id:
+                self._send_json({"error": "This LAB recommendation has expired. Evaluate the scales again."}, status=409)
+                return
+            try:
+                direction = import_direction_stream(state.workdir, f"{draft.experiment}.ff.direction",
+                                                    BytesIO(draft.bank), len(draft.bank))
+            except (OSError, ValueError) as exc:
+                self._send_json({"error": str(exc)}, status=500)
+                return
+            state.lab_direction_draft = None
+            self._send_json({"direction": direction, "scale": draft.scale})
+        finally:
             state.busy.release()
 
     def _handle_disconnect(self, state: GuiState) -> None:

@@ -222,6 +222,10 @@ a { color: var(--green); text-underline-offset: 3px; }
 .lab-results { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 12px; }
 .lab-results.baseline-only { grid-template-columns: minmax(0,1fr); }
 .lab-results .dim { margin: 0 0 8px; }
+.lab-goal { margin-top: 16px; }
+.lab-goal button, #lab-comparison button { padding: 7px 10px; font-size: 12px; }
+.lab-trials { grid-template-columns: repeat(auto-fit,minmax(min(185px,100%),1fr)); margin-bottom: 12px; }
+#lab-comparison:not([hidden]) { margin-bottom: 16px; }
 .lab-file:not([hidden]) { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 14px; }
 .lab-file code { overflow-wrap: anywhere; }
 .lab-inspection:not([hidden]) { margin-bottom: 14px; border: 1px solid var(--line); border-radius: 10px; padding: 12px; }

@@ -7,7 +7,7 @@ import unittest
 from unittest.mock import ANY, Mock, patch
 
 import gui.server as gui
-from gui.model_lab import LAB_EXPERIMENTS, direction_inspection
+from gui.model_lab import LAB_EXPERIMENTS, direction_inspection, goal_verdicts
 from orbit.backend.base import ChatResult
 from orbit.native_llama.directional_steering import build_bank
 
@@ -69,7 +69,8 @@ class LabTests(unittest.TestCase):
     def test_sample_runs_one_message_with_fixed_controls_and_reports_the_active_scale(self):
         manager = Mock(base_url="http://127.0.0.1:12120")
         steering = {"scale": 2.0, "component": "ffn_out"}
-        manager.lab_model_props.return_value = {"directional_steering": steering, "ctx_size": 8192}
+        manager.lab_model_props.return_value = {"directional_steering": steering, "ctx_size": 8192,
+                                                "reasoning_effort_levels": ["none", "high"]}
         manager.active_launch_options.return_value = {"repack": "off"}
         state = SimpleNamespace(manager=manager, busy=threading.Lock(), runtime=Mock())
         handler = self.handler()
@@ -148,6 +149,113 @@ class LabTests(unittest.TestCase):
                 handler._handle_lab(state, build=build)
                 self.assertEqual(handler._send_json.call_args.kwargs["status"], 400)
         self.assertEqual(state.manager.mock_calls, [])
+
+    def test_goal_comparison_rejects_a_custom_test_prompt_before_accessing_the_model(self):
+        state = SimpleNamespace(busy=threading.Lock(), manager=Mock())
+        handler = self.handler()
+        handler._read_json_body.return_value.update(variant="custom", prompt="What colour is snow?",
+                                                    expected_result="Say white.")
+        handler._handle_lab(state, build=False, evaluate=True)
+        self.assertEqual(handler._send_json.call_args.kwargs["status"], 400)
+        self.assertEqual(state.manager.mock_calls, [])
+
+    def test_goal_comparison_requires_improvement_and_a_complete_judgment(self):
+        trials = [{"answer": "An answer.", "finish_reason": "stop"} for _ in range(3)]
+        self.assertEqual(goal_verdicts(trials, {"answer": "011", "finish_reason": "stop"}),
+                         ([False, True, True], 1))
+        self.assertEqual(goal_verdicts(trials, {"answer": "111", "finish_reason": "stop"}),
+                         ([True, True, True], None))
+        self.assertEqual(goal_verdicts(trials, {"answer": "011", "finish_reason": "length"}),
+                         ([None, None, None], None))
+        self.assertEqual(goal_verdicts(trials, {"answer": "222", "finish_reason": "stop"}),
+                         ([None, None, None], None))
+        trials[1]["finish_reason"] = "length"
+        self.assertEqual(goal_verdicts(trials, {"answer": "011", "finish_reason": "stop"}),
+                         ([False, None, True], 2))
+
+    def test_goal_enters_only_neutral_review_and_bank_is_saved_only_on_request(self):
+        for failure in (None, "trial", "restore"):
+            with self.subTest(failure=failure), TemporaryDirectory() as root:
+                manager = Mock()
+                original = gui.ModelLaunch(threads=4, repack="off")
+                active = original
+                base = ["--model-id", gui.IQ1S_TRIAL_ID]
+                manager.lab_selection.return_value = (base, original)
+
+                def restart(selection, *, launch):
+                    nonlocal active
+                    self.assertEqual(selection, base)
+                    self.assertEqual(launch.threads, 4)
+                    self.assertEqual(launch.repack, "off")
+                    if failure == "restore" and active.direction_scale and launch == original:
+                        return False
+                    active = launch
+                    return True
+
+                def props(**_):
+                    return {"threads": 4, "cpu_repack": False, "directional_steering": (
+                        {"scale": active.direction_scale, "component": active.direction_component,
+                         "direction_sha256": active.direction_sha256} if active.direction_scale else None)}
+
+                manager.matches_loaded.side_effect = lambda *_, launch: launch == active
+                manager.restart.side_effect = restart
+                manager.lab_model_props.side_effect = props
+                bank = build_bank("ffn_out", 48, 2304, [1.0] * (48 * 2304))
+                manager.capture_lab_direction.side_effect = lambda _, __, output, ___: output.write_bytes(bank)
+
+                def disconnect():
+                    nonlocal active
+                    active = None
+
+                manager.disconnect_owned.side_effect = disconnect
+                state = SimpleNamespace(manager=manager, busy=threading.Lock(), workdir=Path(root), models_dir=None)
+                handler = self.handler()
+                goal = "Names the red kite."
+                handler._read_json_body.return_value.update(expected_result=goal, prompt="Different prompt.")
+                seen = []
+
+                def run(_, current_props, prompt):
+                    scale = active.direction_scale or 0
+                    seen.append(scale)
+                    if len(seen) <= 3:
+                        self.assertEqual(prompt, LAB_EXPERIMENTS["toy-dialogue"].prompt)
+                        if failure and scale == 1:
+                            raise RuntimeError("Stopped during trial")
+                        answer = "There is a kite." if scale else "It's a surprise."
+                    else:
+                        self.assertEqual(scale, 0)
+                        self.assertIn(goal, prompt)
+                        answer = "011"
+                    return {"answer": answer, "finish_reason": "stop", "configuration": {},
+                            "steering": current_props["directional_steering"]}
+
+                with patch.object(handler, "_run_lab_prompt", side_effect=run):
+                    handler._handle_lab(state, build=False, evaluate=True)
+                self.assertEqual(active, None if failure == "restore" else original)
+                self.assertFalse(state.busy.locked())
+                self.assertFalse((state.workdir / "attachments").exists())
+                if failure:
+                    self.assertIsNone(state.lab_direction_draft)
+                    self.assertEqual(handler._send_json.call_args.kwargs["status"], 500)
+                    if failure == "restore":
+                        manager.disconnect_owned.assert_called_once_with()
+                    else:
+                        manager.disconnect_owned.assert_not_called()
+                    continue
+                self.assertEqual(seen, [0, 1, 2, 0])
+                recommendation = handler._send_json.call_args.args[0]["recommendation"]
+                self.assertEqual(recommendation["scale"], 1)
+                handler._read_json_body.return_value = {"draft": "stale"}
+                handler._save_lab_direction(state)
+                self.assertEqual(handler._send_json.call_args.kwargs["status"], 409)
+                self.assertFalse((state.workdir / "attachments").exists())
+                handler._read_json_body.return_value = {"draft": recommendation["draft"]}
+                handler._save_lab_direction(state)
+                info = handler._send_json.call_args.args[0]
+                self.assertEqual((state.workdir / info["direction"]["path"]).read_bytes(), bank)
+                self.assertEqual(info["scale"], 1)
+                handler._save_lab_direction(state)
+                self.assertEqual(handler._send_json.call_args.kwargs["status"], 409)
 
     def test_build_uses_paired_examples_and_imports_a_valid_direction(self):
         with TemporaryDirectory() as root:
