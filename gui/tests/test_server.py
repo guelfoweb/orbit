@@ -91,6 +91,20 @@ class GuiCompatibilityTests(unittest.TestCase):
             self.assertEqual(state.session_name,"old.json")
             self.assertFalse(state.busy.locked())
 
+    def test_registered_iq1_shows_vulkan_but_cpu_trial_does_not(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "lib").mkdir()
+            for name in ("libllama.so", "libggml-vulkan.so", "liborbit-chat-bridge.so.identity.json"):
+                (root / "lib" / name).touch()
+            row = SimpleNamespace(local="AVAILABLE", support="VERIFIED", model="Inkling IQ1_S",
+                                  model_id=gui.IQ1S_TRIAL_ID, path_or_action="/model.gguf")
+            with (patch("orbit.native_llama.model_discovery.discover_models", return_value=SimpleNamespace(rows=[row])),
+                  patch("orbit.native_llama.native_families.native_family", return_value=SimpleNamespace(root=root))):
+                for trial in (False, True):
+                    with patch.object(gui, "IQ1S_TRIAL_ENABLED", trial):
+                        self.assertIs(gui.discover_model_rows()[0]["intel_gpu_ready"], not trial)
+
     def test_unlisted_model_cannot_start_a_backend(self):
         with tempfile.TemporaryDirectory() as root:
             state=self.state(root);state.manager.restart=Mock()

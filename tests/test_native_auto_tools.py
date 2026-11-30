@@ -55,7 +55,7 @@ class FakeBackend:
 
 
 class NativeAutoToolsTests(unittest.TestCase):
-    def test_backend_requires_exact_verified_cpu_profile(self):
+    def test_backend_requires_verified_profile_and_actual_acceleration(self):
         backend = LlamaServerBackend(base_url="http://127.0.0.1:12120", timeout=1)
         props = {
             "backend": "orbit-native",
@@ -80,6 +80,11 @@ class NativeAutoToolsTests(unittest.TestCase):
                     props["model_compatibility"][key] = True
             props["acceleration"]["active"] = "intel-gpu"
             self.assertFalse(backend.supports_native_auto_tools())
+            props["acceleration"].update(requested="intel-gpu", offloaded_layers=49, gpu_weight_bytes=7_500_000_000)
+            self.assertTrue(backend.supports_native_auto_tools())
+            for key, invalid in (("offloaded_layers", 0), ("gpu_weight_bytes", True), ("requested", "cpu")):
+                with self.subTest(key=key), patch.dict(props["acceleration"], {key: invalid}):
+                    self.assertFalse(backend.supports_native_auto_tools())
 
     def test_native_text_completes_in_one_call_with_all_tools_visible(self):
         backend = FakeBackend(_result("A concise answer."))

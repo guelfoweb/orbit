@@ -371,12 +371,22 @@ class LlamaServerBackend:
         props = self._props_or_empty()
         compatibility = props.get("model_compatibility")
         acceleration = props.get("acceleration")
+        if not isinstance(acceleration, dict):
+            return False
+        device = acceleration.get("active")
+        layers = acceleration.get("offloaded_layers")
+        gpu_bytes = acceleration.get("gpu_weight_bytes")
+        vulkan = (
+            device == "intel-gpu"
+            and acceleration.get("requested") == device
+            and type(layers) is int and layers > 0
+            and type(gpu_bytes) is int and gpu_bytes > 0
+        )
         return (
             props.get("backend") == "orbit-native"
             and props.get("native_auto_tools_protocol") == NATIVE_AUTO_TOOLS_PROTOCOL
             and props.get("mtp_enabled") is False
-            and isinstance(acceleration, dict)
-            and acceleration.get("active") == "cpu"
+            and (device == "cpu" or vulkan)
             and isinstance(compatibility, dict)
             and compatibility.get("compatibility_profile") == INKLING2_IQ1S_PROFILE_ID
             and compatibility.get("verified") is True

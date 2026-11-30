@@ -2580,7 +2580,7 @@ class NativeLlamaClient:
                 utf8_errors=utf8_errors,
                 request_timing=request_timing,
                 **({"aligned_prefix_reuse": True} if aligned_reuse else {}),
-                **({"inkling_auto_prefill": True} if auto_prefill else {}),
+                **({"inkling_auto_prefill": True} if auto_prefill and self.paths.accelerator == "cpu" else {}),
             )
             if timings.cancelled:
                 self._invalidate_aligned_prefix("cancelled")
@@ -5316,33 +5316,40 @@ class NativeLlamaClient:
             return False
         if not cache_policy_for_profile(getattr(profile, "profile_id", None)).aligned_prompt_checkpoint:
             return False
-        from .aligned_prefix_cache import gpu_config, gpu_enabled
         gpu = getattr(getattr(self, "paths", None), "accelerator", "cpu") == "intel-gpu"
-        status = getattr(self, "_acceleration_status", {})
-        layout = (gpu_enabled() and gpu_config(self.config)
-                  and getattr(self.paths, "abi_profile", None) == "mainline-b12611"
-                  and bool(getattr(self, "_gpu_prefix_backend_identity", None))
-                  and status.get("active") == "intel-gpu"
-                  and status.get("gpu_weight_bytes", 0) > 0) if gpu else (
-                      aligned_prefix_enabled() and aligned_prefix_config(self.config))
+        layout = self._gpu_aligned_prefix_layout() if gpu else (
+            aligned_prefix_enabled() and aligned_prefix_config(self.config))
         return (layout and not thinking
                 and current_reasoning_effort() in (None, "none")
                 and not self._session.mtp_enabled
                 and getattr(self, "_persistent_mtp_runtime", None) is None
                 and self._session.prompt_cache_mode == "chat:thinking=off")
 
+    def _gpu_aligned_prefix_layout(self) -> bool:
+        from .aligned_prefix_cache import gpu_config, gpu_enabled
+
+        status = getattr(self, "_acceleration_status", {})
+        return (gpu_enabled() and gpu_config(self.config)
+                and getattr(self.paths, "abi_profile", None) == "mainline-b12611"
+                and bool(getattr(self, "_gpu_prefix_backend_identity", None))
+                and status.get("active") == "intel-gpu"
+                and status.get("gpu_weight_bytes", 0) > 0)
+
     def _inkling_auto_prefill_eligible(self, thinking, messages) -> bool:
         profile = getattr(self, "model_profile", None)
         if (not getattr(profile, "verified", False) or profile.profile_id != INKLING2_IQ1S_PROFILE_ID
                 or thinking or not messages or self._session.prompt_cache_mode != "tools:thinking=off"
-                or getattr(getattr(self, "paths", None), "accelerator", None) != "cpu"
                 or current_reasoning_effort() not in (None, "none")
-                or self._session.mtp_enabled or getattr(self, "_persistent_mtp_runtime", None) is not None
-                or not aligned_prefix_config(self.config)):
+                or self._session.mtp_enabled or getattr(self, "_persistent_mtp_runtime", None) is not None):
             return False
         from orbit.runtime.native_auto import is_request
 
-        return is_request(messages)
+        if not is_request(messages):
+            return False
+        accelerator = getattr(getattr(self, "paths", None), "accelerator", None)
+        if accelerator == "intel-gpu":
+            return self._gpu_aligned_prefix_layout()
+        return accelerator == "cpu" and aligned_prefix_config(self.config)
 
     def _aligned_prefix_identity(self) -> str:
         identity = {
@@ -5361,8 +5368,10 @@ class NativeLlamaClient:
         if self.model_profile.profile_id == INKLING2_IQ1S_PROFILE_ID:
             identity["strategy"] = "inkling-auto-prefill-768-ubatch-v2"
         if getattr(self.paths, "accelerator", "cpu") == "intel-gpu":
-            identity.update(strategy="aligned-prefill-1024-gpu-v1",
-                            vulkan=self._gpu_prefix_backend_identity,
+            strategy = ("inkling-auto-prefill-768-vulkan-v1"
+                        if self.model_profile.profile_id == INKLING2_IQ1S_PROFILE_ID
+                        else "aligned-prefill-1024-gpu-v1")
+            identity.update(strategy=strategy, vulkan=self._gpu_prefix_backend_identity,
                             device=self._acceleration_status)
         steering = self.directional_steering_status()
         if steering is not None:
