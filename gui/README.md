@@ -50,6 +50,30 @@ python3 -m gui.server --base-url http://127.0.0.1:12120 --workdir .
 Open [Orbit](http://127.0.0.1:8770/). The model badge shows the live scale
 and its tooltip shows the activation component.
 
+### LAB
+
+With IQ1_S loaded on CPU in a managed GUI, open **LAB** and choose an experiment
+and a prompt variant.
+Run it with steering off to record a baseline. Apply a compatible direction
+in **Models**, reopen **LAB**, and run the same sample with steering active.
+The two results show the answer, live scale, token counts, elapsed time, and
+finish reason. Each request uses the sample alone, tools off, temperature zero,
+and minimum reasoning effort. The run results are kept in the current browser
+tab. The finish reason describes generation completion, including a token
+limit, while the answer text shows what the model chose to say.
+
+**Build FFN direction** uses the paired examples for the selected sample. Orbit
+stops its model, runs the shared CPU extractor, reconnects the original model,
+and saves an `.ff.direction` file under the workspace's attachments directory.
+**Open in Models** fills in its path and starting scale. The sample itself is
+held out from extraction.
+
+**Inspect FFN direction** shows the eight largest coefficients by absolute
+value for each execution stage, retaining the sign and zero-based hidden
+index. A repeated layer pass has its own stage. The panel describes the
+generated bank. The per-input activation change also depends on the model's
+live activation and the selected scale.
+
 ## Choose tools
 
 Use **Tools → Custom…** to select individual tools, then choose **Use selected

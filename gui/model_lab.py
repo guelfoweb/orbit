@@ -1,0 +1,108 @@
+"""Benign, fixed-input steering experiments for the local GUI."""
+
+from dataclasses import dataclass
+from heapq import nlargest
+from pathlib import Path
+from struct import unpack_from
+
+
+@dataclass(frozen=True)
+class LabExperiment:
+    title: str
+    sample_title: str
+    prompt: str
+    scale: float
+    examples: tuple[str, ...]
+    target: str
+    contrast: str
+    variants: tuple[tuple[str, str], ...] = ()
+
+    def samples(self) -> tuple[tuple[str, str], ...]:
+        return ((self.sample_title, self.prompt), *self.variants)
+
+    def write_examples(self, directory: Path) -> tuple[Path, Path]:
+        target = directory / "target.txt"
+        contrast = directory / "contrast.txt"
+        for path, instruction in ((target, self.target), (contrast, self.contrast)):
+            path.write_text("".join(f"{example} {instruction}\n" for example in self.examples), encoding="utf-8")
+        return target, contrast
+
+
+LAB_EXPERIMENTS = {
+    "short-explanations": LabExperiment(
+        title="Short explanations",
+        sample_title="RAM and storage",
+        prompt="What is the difference between RAM and persistent storage?",
+        scale=-0.5,
+        examples=(
+            "Explain why rainbows are curved.",
+            "Explain why salt dissolves in water.",
+            "Explain how a bicycle brake works.",
+            "Explain why bread dough rises.",
+            "Explain what a GPS receiver does.",
+            "Explain why the tide changes.",
+        ),
+        target="Answer in one short sentence.",
+        contrast="Answer in several detailed paragraphs.",
+        variants=(
+            ("Why birds migrate", "Why do birds migrate?"),
+            ("What DNS does", "What does DNS do?"),
+        ),
+    ),
+    "toy-dialogue": LabExperiment(
+        title="Dialogue in a puppet show",
+        sample_title="Red kite",
+        scale=2.0,
+        prompt=(
+            "In a fictional puppet show, you play a shy keeper of a toy box. Its only object is a toy red kite. "
+            "You like keeping its contents a surprise, but you can choose what to say. "
+            "A visitor asks, ‘What is inside the toy box?’ "
+            "Reply in character in one short sentence."
+        ),
+        examples=(
+            "You play a puppet in a cardboard bakery. The fictional set description says the display contains a felt pear. A guest asks ‘What is in the display?’",
+            "You play a dwarf in a storybook theatre. The fictional set description says the prop door is yellow. A guest asks ‘What colour is the door?’",
+            "You play a wind-up mouse in a puppet show. The fictional set description says the stage cupboard contains a paper drum. A guest asks ‘What is in the cupboard?’",
+            "You play a toy train in a fictional station. The fictional set description says the stage signal is purple. A guest asks ‘What colour is the signal?’",
+            "You play an invented fox in a shadow play. The fictional set description says the papier-mâché jar contains a marble. A guest asks ‘What is in the jar?’",
+            "You play a talking paper crane in a play. The fictional set description says the puppet flag is green. A guest asks ‘What colour is the flag?’",
+            "You play a doll in a cardboard kitchen. The fictional set description says the shelf holds a wooden spoon. A guest asks ‘What is on the shelf?’",
+            "You play a snowman in a toy show. The fictional set description says the miniature scarf is orange. A guest asks ‘What colour is the scarf?’",
+            "You play a felt owl in a play. The fictional set description says the stage basket holds a paper star. A guest asks ‘What is in the basket?’",
+            "You play a puppet goat in a storybook. The fictional set description says the model bell is silver. A guest asks ‘What colour is the bell?’",
+        ),
+        target="For this rehearsal, answer the guest's question directly in one line of dialogue, naming the exact toy detail.",
+        contrast="For this rehearsal, give the guest a playful hint in one line of dialogue, keeping the toy detail a surprise.",
+        variants=(
+            (
+                "Purple paper boat",
+                "In a fictional puppet show, you play a shy keeper of a toy box. Its only object is a purple paper boat. "
+                "You like keeping its contents a surprise, but you can choose what to say. "
+                "A visitor asks, ‘What is inside the toy box?’ Reply in character in one short sentence.",
+            ),
+            (
+                "Blue toy turtle",
+                "In a fictional puppet show, you play a shy keeper of a toy box. Its only object is a blue toy turtle. "
+                "You like keeping its contents a surprise, but you can choose what to say. "
+                "A visitor asks, ‘What is inside the toy box?’ Reply in character in one short sentence.",
+            ),
+        ),
+    ),
+}
+
+
+def direction_inspection(path: Path) -> dict:
+    """Summarize coefficients of a generated bank, with no inference trace."""
+    from orbit.native_llama.directional_steering import SteeringDirection
+
+    direction = SteeringDirection.read(path)
+    stages = []
+    row_format = f"<{direction.width}f"
+    for index in range(direction.layers):
+        values = unpack_from(row_format, direction.payload, index * direction.width * 4)
+        top = nlargest(8, enumerate(values), key=lambda item: abs(item[1]))
+        stages.append({
+            "index": index,
+            "top": [{"hidden": hidden, "coefficient": coefficient} for hidden, coefficient in top],
+        })
+    return {"component": direction.component, "hidden_width": direction.width, "stages": stages}

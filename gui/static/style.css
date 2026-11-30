@@ -203,6 +203,7 @@ a { color: var(--green); text-underline-offset: 3px; }
 
 #panel-backdrop { position: fixed; inset: 0; z-index: 9; background: #12221f73; }
 #side-panel { position: fixed; top: 0; right: 0; bottom: 0; z-index: 10; width: min(480px, 100%); background: var(--bg); box-shadow: -10px 0 40px var(--shadow); overflow-y: auto; }
+#side-panel.lab-panel { width: min(740px, 100%); }
 .panel-top { display: flex; justify-content: space-between; align-items: center; position: sticky; top: 0; z-index: 1; border-bottom: 1px solid var(--line); background: var(--bg); padding: 15px 22px; }
 .panel-top h2 { margin: 0; font-size: 20px; letter-spacing: -.025em; }
 #panel-close { font-size: 23px; }
@@ -211,6 +212,24 @@ a { color: var(--green); text-underline-offset: 3px; }
 .panel-search { width: 100%; padding: 9px 12px; }
 .dim,.panel-empty { font-size: 12px; color: var(--dim); }
 .panel-empty { text-align: center; padding: 20px 0; }
+.lab-controls { display: flex; flex-wrap: wrap; align-items: end; gap: 8px; }
+.lab-controls label { display: grid; gap: 4px; min-width: min(230px,100%); font-size: 12px; }
+.lab-controls select, .lab-controls button, .lab-file button { padding: 7px 10px; font-size: 12px; }
+.lab-controls .primary:hover:not(:disabled) { background: var(--accent); color: var(--on-accent); }
+.lab-prompt, .lab-results section { border: 1px solid var(--line); border-radius: 10px; background: var(--surface); padding: 13px; }
+.lab-prompt, .lab-results pre { white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; margin: 0; }
+.lab-results { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 12px; }
+.lab-results .dim { margin: 0 0 8px; }
+.lab-file:not([hidden]) { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 14px; }
+.lab-file code { overflow-wrap: anywhere; }
+.lab-inspection:not([hidden]) { margin-bottom: 14px; border: 1px solid var(--line); border-radius: 10px; padding: 12px; }
+.lab-inspection summary { cursor: pointer; font-weight: 650; }
+.lab-inspection label { display: flex; gap: 8px; align-items: center; font-size: 12px; }
+.lab-inspection table { margin-top: 10px; width: 100%; border-collapse: collapse; text-align: left; font-variant-numeric: tabular-nums; font-size: 12px; }
+.lab-inspection td,.lab-inspection th { padding: 3px 8px; border-bottom: 1px solid var(--line); }
+@media (max-width: 540px) {
+  .lab-results { grid-template-columns: 1fr; }
+}
 .model-group { margin: 20px 0; }
 .model-row,.session-row { display: flex; align-items: center; justify-content: space-between; gap: 9px; border: 1px solid var(--line); border-radius: 10px; background: var(--surface); padding: 10px 11px; margin: 8px 0; }
 .model-row { align-items: stretch; flex-direction: column; }

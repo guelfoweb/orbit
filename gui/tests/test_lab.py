@@ -1,0 +1,194 @@
+from pathlib import Path
+import subprocess
+from tempfile import TemporaryDirectory
+import threading
+from types import SimpleNamespace
+import unittest
+from unittest.mock import ANY, Mock, patch
+
+import gui.server as gui
+from gui.model_lab import LAB_EXPERIMENTS, direction_inspection
+from orbit.backend.base import ChatResult
+from orbit.native_llama.directional_steering import build_bank
+
+
+class LabTests(unittest.TestCase):
+    def test_sample_stays_outside_the_paired_examples(self):
+        with TemporaryDirectory() as root:
+            for experiment in LAB_EXPERIMENTS.values():
+                target, contrast = experiment.write_examples(Path(root))
+                left, right = target.read_text().splitlines(), contrast.read_text().splitlines()
+                self.assertEqual(len(left), len(right))
+                self.assertGreaterEqual(len(left), 2)
+                for _, prompt in experiment.samples():
+                    self.assertNotIn(prompt, left + right)
+
+    def test_inspection_preserves_signed_coefficients_and_zero_based_indices(self):
+        with TemporaryDirectory() as root:
+            path = Path(root) / "test.direction"
+            path.write_bytes(build_bank("ffn_out", 2, 4, [-3, 4, 0, 0, 0, -2, 0, 1]))
+            first, second = direction_inspection(path)["stages"]
+            self.assertEqual((first["index"], second["index"]), (0, 1))
+            self.assertEqual([row["hidden"] for row in first["top"][:2]], [1, 0])
+            self.assertAlmostEqual(first["top"][1]["coefficient"], -0.6)
+            self.assertEqual(second["top"][0]["hidden"], 1)
+            self.assertLess(second["top"][0]["coefficient"], 0)
+
+    def handler(self, experiment="toy-dialogue"):
+        handler = object.__new__(gui.GuiRequestHandler)
+        handler._read_json_body = Mock(return_value={"experiment": experiment})
+        handler._send_json = Mock()
+        return handler
+
+    def test_lab_rejects_unknown_experiments_and_releases_no_other_turn_lock(self):
+        state = SimpleNamespace(busy=threading.Lock())
+        handler = self.handler("unlisted")
+        handler._handle_lab(state, build=True)
+        self.assertEqual(handler._send_json.call_args.kwargs["status"], 400)
+        self.assertTrue(state.busy.acquire(blocking=False))
+        try:
+            handler = self.handler()
+            handler._handle_lab(state, build=False)
+            self.assertEqual(handler._send_json.call_args.kwargs["status"], 409)
+            self.assertTrue(state.busy.locked())
+        finally:
+            state.busy.release()
+
+    def test_lab_requires_an_owned_cpu_iq1_model(self):
+        manager = gui.ServerManager(base_url="http://127.0.0.1:12120", manages=True)
+        props = {"model_id": gui.IQ1S_TRIAL_ID, "acceleration": {"active": "intel-gpu"}, "in_flight": False}
+        with (patch.object(manager, "_owns_listener", return_value=True),
+              patch.object(manager, "_read_props", return_value=props)):
+            with self.assertRaisesRegex(ValueError, "on CPU"):
+                manager.lab_model_props()
+        with (patch.object(manager, "_owns_listener", side_effect=[True, False]),
+              patch.object(manager, "_read_props", return_value=props)):
+            with self.assertRaisesRegex(ValueError, "GUI-managed"):
+                manager.lab_model_props()
+
+    def test_sample_runs_one_message_with_fixed_controls_and_reports_the_active_scale(self):
+        manager = Mock(base_url="http://127.0.0.1:12120")
+        steering = {"scale": 2.0, "component": "ffn_out"}
+        manager.lab_model_props.return_value = {"directional_steering": steering, "ctx_size": 8192}
+        manager.active_launch_options.return_value = {"repack": "off"}
+        state = SimpleNamespace(manager=manager, busy=threading.Lock(), runtime=Mock())
+        handler = self.handler()
+        with (patch.object(gui, "LlamaServerBackend") as backend,
+              patch.object(gui, "ChatRuntime") as runtime):
+            model = backend.return_value
+            runtime.return_value.ask_chat.return_value = ChatResult("A red kite.", "inkling", "stop", [], 83, 67, 0, None, None)
+            handler._handle_lab(state, build=False)
+        runtime.assert_called_once_with(backend=model)
+        runtime.return_value.ask_chat.assert_called_once_with(
+            LAB_EXPERIMENTS["toy-dialogue"].prompt,
+            temperature=0.0, max_tokens=480, on_final_delta=ANY,
+        )
+        self.assertEqual(model.reasoning_effort, "none")
+        self.assertEqual(state.runtime.mock_calls, [])
+        response = handler._send_json.call_args.args[0]
+        self.assertEqual(response["steering"], steering)
+        self.assertEqual(response["configuration"]["ctx_size"], 8192)
+        self.assertEqual(response["finish_reason"], "stop")
+        self.assertFalse(state.busy.locked())
+
+    def test_sample_variant_is_selected_by_index_and_cannot_override_the_prompt(self):
+        manager = Mock(base_url="http://127.0.0.1:12120")
+        manager.lab_model_props.return_value = {}
+        manager.active_launch_options.return_value = {}
+        state = SimpleNamespace(manager=manager, busy=threading.Lock())
+        handler = self.handler()
+        handler._read_json_body.return_value.update(variant=True, prompt="A different prompt.")
+        handler._handle_lab(state, build=False)
+        self.assertEqual(handler._send_json.call_args.kwargs["status"], 400)
+        handler._read_json_body.return_value["variant"] = 1
+        with patch.object(gui, "LlamaServerBackend"), patch.object(gui, "ChatRuntime") as runtime:
+            runtime.return_value.ask_chat.return_value = ChatResult("A boat.", "inkling", "stop", [], 20, 30, 0, None, None)
+            handler._handle_lab(state, build=False)
+        sample = LAB_EXPERIMENTS["toy-dialogue"].samples()[1][1]
+        self.assertEqual(runtime.return_value.ask_chat.call_args.args[0], sample)
+        self.assertEqual(handler._send_json.call_args.args[0]["prompt"], sample)
+
+    def test_build_uses_paired_examples_and_imports_a_valid_direction(self):
+        with TemporaryDirectory() as root:
+            manager = Mock()
+            state = SimpleNamespace(manager=manager, busy=threading.Lock(), workdir=Path(root), models_dir=None)
+
+            def extract(target, contrast, output, models_dir):
+                self.assertEqual(len(target.read_text().splitlines()), 10)
+                self.assertEqual(len(contrast.read_text().splitlines()), 10)
+                self.assertIsNone(models_dir)
+                values = [1.0] * (48 * 2304)
+                output.write_bytes(build_bank("ffn_out", 48, 2304, values))
+
+            manager.capture_lab_direction.side_effect = extract
+            handler = self.handler()
+            handler._handle_lab(state, build=True)
+            info = handler._send_json.call_args.args[0]["direction"]
+            self.assertTrue(info["path"].endswith("/toy-dialogue.ff.direction"))
+            self.assertEqual((Path(root) / info["path"]).stat().st_size, info["size"])
+            inspection = handler._send_json.call_args.args[0]["inspection"]
+            self.assertEqual(inspection["component"], "ffn_out")
+            self.assertEqual(inspection["hidden_width"], 2304)
+            self.assertEqual(len(inspection["stages"]), 48)
+            self.assertEqual([x["hidden"] for x in inspection["stages"][0]["top"]], list(range(8)))
+            self.assertFalse(state.busy.locked())
+
+    def test_capture_waits_for_both_processes_and_restores_the_exact_selection(self):
+        for timeout in (False, True):
+            with self.subTest(timeout=timeout), TemporaryDirectory() as root:
+                manager = gui.ServerManager(base_url="http://127.0.0.1:12120", manages=True)
+                manager._log_path = Path(root) / "server.log"
+                old_process, capture = Mock(), Mock()
+                manager._process = old_process
+                selection = ["--model-id", gui.IQ1S_TRIAL_ID, "--direction-unused-for-test"]
+                manager._expected_selection = selection
+                order = []
+
+                def stop():
+                    order.append("old stopped" if manager._process is old_process else "capture stopped")
+                    manager._process = None
+
+                def spawn_capture(argv, **kwargs):
+                    self.assertIn("build-direction", argv)
+                    self.assertIsNone(manager._process)
+                    order.append("capture launched")
+                    return capture
+
+                def wait(**kwargs):
+                    order.append("capture waited")
+                    if timeout:
+                        raise subprocess.TimeoutExpired("extract", 180)
+                    return 0
+
+                def reconnect(args):
+                    self.assertEqual(args, selection)
+                    self.assertIsNone(manager._process)
+                    order.append("model restored")
+
+                capture.wait.side_effect = wait
+                with (patch.object(manager, "lab_model_props"),
+                      patch.object(manager, "stop_locked", side_effect=stop),
+                      patch.object(manager, "_spawn", side_effect=reconnect),
+                      patch.object(manager, "wait_ready", return_value=True),
+                      patch.object(gui.subprocess, "Popen", side_effect=spawn_capture)):
+                    paths = [Path(root) / name for name in ("good.txt", "contrast.txt", "out.direction")]
+                    if timeout:
+                        with self.assertRaisesRegex(RuntimeError, "time limit"):
+                            manager.capture_lab_direction(*paths, None)
+                    else:
+                        manager.capture_lab_direction(*paths, None)
+                self.assertEqual(order, [
+                    "old stopped", "capture launched", "capture waited", "capture stopped", "model restored",
+                ])
+
+    def test_capture_does_not_launch_a_process_after_shutdown_has_started(self):
+        with TemporaryDirectory() as root:
+            manager = gui.ServerManager(base_url="http://127.0.0.1:12120", manages=True)
+            manager._log_path = Path(root) / "server.log"
+            with (patch.object(manager, "lab_model_props"),
+                  patch.object(manager, "stop_locked", side_effect=manager.request_shutdown),
+                  patch.object(gui.subprocess, "Popen") as spawn):
+                paths = [Path(root) / name for name in ("good.txt", "contrast.txt", "out.direction")]
+                with self.assertRaisesRegex(RuntimeError, "closing"):
+                    manager.capture_lab_direction(*paths, None)
+            spawn.assert_not_called()
