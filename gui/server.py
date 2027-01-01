@@ -185,6 +185,27 @@ _THOUGHT_END = "<channel|>"
 IQ1S_TRIAL_ID = "inkling2-mini-ud-iq1-s"
 IQ1S_TRIAL_ENABLED = bool(_RUNTIME_ROOT and _RUNTIME_MANIFEST.get("iq1s_cpu_trial") is True)
 
+def expert_snapshot(base_url: str, enabled: bool | dict | None = None) -> dict:
+    """Read the observer without joining the server's inference lock."""
+    change = isinstance(enabled, dict)
+    data = None if enabled is None else json.dumps(enabled if change else {"enabled": enabled}).encode()
+    request = urllib.request.Request(base_url.rstrip("/") + "/diagnostics/expert-map", data=data,
+                                     headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(request, timeout=60 if change else 2) as response:
+            result = json.loads(response.read(2 * 1024**2))
+        if isinstance(result, dict) and result.get("available") is True:
+            return result
+    except urllib.error.HTTPError as exc:
+        if change:
+            raise ValueError(json.loads(exc.read(4096)).get('error', 'Profile was not applied')) from exc
+    except (OSError, ValueError):
+        pass
+    if change:
+        raise ValueError("Check the loaded model and profile status before retrying.")
+    return {"available": False}
+
+
 class GuiStreamAbort(StreamConsumerAbort):
     """Raised by stream callbacks when the analyst pressed stop.
 
@@ -1789,6 +1810,8 @@ class GuiRequestHandler(BaseHTTPRequestHandler):
                     self._send_json(state.history_payload())
                 finally:
                     state.busy.release()
+        elif path == "/api/lab/experts":
+            self._send_json(expert_snapshot(self.server.state.backend.base_url))
         elif path == "/api/lab":
             if self._api_guard():
                 self._send_json({"custom_prompts": list(LAB_DIRECTIONS), "max_scales": MAX_LAB_SCALES})
@@ -1912,6 +1935,23 @@ class GuiRequestHandler(BaseHTTPRequestHandler):
 
         if path == "/api/disconnect":
             self._handle_disconnect(state)
+            return
+
+        if path == "/api/lab/experts/profile":
+            if not self._acquire_workspace(state, "Wait for the current operation to finish."):
+                return
+            try:
+                payload = self._request_payload
+                if payload.get("action") not in ("apply", "clear", "suggest", "forget", "mode"):
+                    raise ValueError("Select or clear an expert profile.")
+                self._send_json(expert_snapshot(state.backend.base_url, payload))
+            except ValueError as exc:
+                self._send_json({"error": str(exc)}, status=400)
+            finally:
+                state.busy.release()
+            return
+        if path in ("/api/lab/experts", "/api/lab/experts/run"):
+            self._handle_experts(state, self._request_payload, run=path.endswith("/run"))
             return
 
         if path in ("/api/lab/run", "/api/lab/evaluate"):
@@ -2053,6 +2093,60 @@ class GuiRequestHandler(BaseHTTPRequestHandler):
             state.busy.release()
 
     # -- model switching ------------------------------------------------------
+
+    def _acquire_workspace(self, state, conflict):
+        if state.busy.acquire(blocking=False):
+            return True
+        self._send_json({"error": conflict}, status=409)
+        return False
+
+    def _handle_experts(self, state: GuiState, payload: dict, *, run: bool) -> None:
+        prompt = payload.get("prompt")
+        limit = payload.get("max_tokens", 128)
+        enabled = True if run else payload.get("enabled")
+        if run and (not isinstance(prompt, str) or not prompt.strip() or len(prompt) > 8000
+                    or type(limit) is not int or not 1 <= limit <= 2048):
+            self._send_json({"error": "Enter a prompt and a token limit between 1 and 2,048."}, status=400)
+            return
+        if type(enabled) is not bool:
+            self._send_json({"error": "Choose whether to track expert routing."}, status=400)
+            return
+        if not self._acquire_workspace(state, "Wait for the current operation to finish."):
+            return
+        url = state.backend.base_url
+        temporary = False
+        try:
+            previous = expert_snapshot(url)
+            if not previous.get("available") or previous.get("status") == "running":
+                self._send_json({"error": "Load a supported Qwen4 model on CPU and wait until it is idle."}, status=409)
+                return
+            current = expert_snapshot(url, enabled)
+            if current.get("enabled") is not enabled:
+                self._send_json({"error": "Could not change tracking. Check the model and try again."}, status=409)
+                return
+            if not run:
+                self._send_json(current)
+                return
+            temporary = not previous["enabled"]
+            state.abort_event = threading.Event()
+            def check_stop(_):
+                if state.abort_event.is_set():
+                    raise GuiStreamAbort()
+
+            backend = LlamaServerBackend(base_url=url, timeout=900, thinking=False)
+            result = backend.chat_stream([{"role": "user", "content": prompt}], tools=None,
+                                         temperature=0.0, max_tokens=limit, on_delta=check_stop,
+                                         on_progress=check_stop)
+            self._send_json({"answer": result.content, "finish_reason": result.finish_reason,
+                             "completion_tokens": result.completion_tokens})
+        except GuiStreamAbort:
+            self._send_json({"error": "Inference stopped. The trace is partial."}, status=409)
+        except (RecoverableBackendError, OSError, ValueError) as exc:
+            self._send_json({"error": str(exc)}, status=409)
+        finally:
+            if temporary:
+                expert_snapshot(url, False)
+            state.busy.release()
 
     def _handle_lab(self, state: GuiState, *, evaluate: bool = False) -> None:
         payload = self._read_json_body() or {}

@@ -1,0 +1,759 @@
+diff --git a/src/orbit/native_llama/client.py b/src/orbit/native_llama/client.py
+index 165740e..f357eae 100644
+--- a/src/orbit/native_llama/client.py
++++ b/src/orbit/native_llama/client.py
+@@ -365,6 +365,7 @@ class NativeLlamaClient:
+             or research_admission is not None
+         ):
+             raise ValueError("directional steering requires the registered CPU Inkling 2 Mini UD-IQ1_S model")
++        self.expert_map = None
+         self._research_admission = research_admission
+         self._research_attestation = None
+         if research_admission is not None and (
+@@ -595,6 +596,9 @@ class NativeLlamaClient:
+         ctx, self._session.ctx_tgt = self._session.ctx_tgt, None
+         if ctx:
+             lib.llama_free(ctx)
++        if getattr(self, "expert_map", None) is not None:
++            self.expert_map.close()
++            self.expert_map = None
+         steering = getattr(self, "_directional_steering", None)
+         if steering is not None:
+             steering.close()
+@@ -643,7 +647,13 @@ class NativeLlamaClient:
+     def load(self, on_progress=None) -> None:
+         admission = getattr(self, "_research_admission", None)
+         if admission is not None:
+-            self._research_attestation = admission.attest(self.paths.model)
++            if (admission.architecture == "qwen4exp" and admission.engram is None
++                    and getattr(getattr(self, "config", None), "gpu_layers", None) == 0):
++                from .expert_residency import scan_discards
++                discard = scan_discards(self.paths.model, admission)
++                self._research_attestation = admission.attest(self.paths.model, discard=discard)
++            else:
++                self._research_attestation = admission.attest(self.paths.model)
+         if self._model or self._session.ctx_tgt:
+             self._invalidate_qwen_route_prefix(
+                 "model_reload", profile_id=QWEN3_CODER_PROFILE_ID
+@@ -722,6 +732,18 @@ class NativeLlamaClient:
+ 
+         try:
+             self._initialize_directional_steering(ctx_params)
++            if (admission is not None and admission.architecture == "qwen4exp"
++                    and self.config.gpu_layers == 0 and not ctx_params.cb_eval):
++                from .expert_map import ExpertMap
++                import sys
++                try:
++                    self.expert_map = ExpertMap(admission, self.paths.model)
++                    self.expert_map.install(ctx_params)
++                except (OSError, ValueError, AttributeError) as exc:
++                    if self.expert_map:
++                        self.expert_map.close()
++                    self.expert_map = None
++                    print(f"[orbit] Expert map unavailable: {exc}", file=sys.stderr)
+             self._session.ctx_tgt = lib.llama_init_from_model(self._model, ctx_params)
+             if not self._session.ctx_tgt:
+                 raise RuntimeError("failed to create llama context")
+@@ -3257,6 +3279,8 @@ class NativeLlamaClient:
+         lib = self.lib.lib
+         if self.config.moe_expert_usage_enabled:
+             self.lib.set_expert_usage_phase(1)
++        if getattr(self, "expert_map", None) is not None:
++            self.expert_map.phase(1)
+         while processed < end and not self.cancel_event.is_set():
+             if should_cancel and should_cancel():
+                 self.cancel()
+@@ -3270,6 +3294,8 @@ class NativeLlamaClient:
+                 decode_rc = self._decode_target(batch, n)
+             else:
+                 decode_rc = lib.llama_decode(self._session.ctx_tgt, batch)
++            if getattr(self, "expert_map", None) is not None:
++                self.expert_map.batch_done(prefill=True)
+             if kv_diag_enabled():
+                 emit_decode_kv_state(
+                     stage="prefill",
+@@ -5053,6 +5079,8 @@ class NativeLlamaClient:
+         lib = self.lib.lib
+         if self.config.moe_expert_usage_enabled:
+             self.lib.set_expert_usage_phase(2)
++        if getattr(self, "expert_map", None) is not None:
++            self.expert_map.phase(2)
+         sampler = sampler_override or self._session.sampler
+         # Overrides are newly owned per request and may already be primed
+         # with the template generation prefix. Only the reusable default resets.
+@@ -5118,6 +5146,8 @@ class NativeLlamaClient:
+                              else self._decode_target(batch, 1))
+             else:
+                 decode_rc = lib.llama_decode(self._session.ctx_tgt, batch)
++            if getattr(self, "expert_map", None) is not None:
++                self.expert_map.batch_done(prefill=False)
+             if kv_diag_enabled():
+                 # Sampled after the call: on rc=1 llama.cpp restores the memory
+                 # to its pre-call state, so this reads exactly the frontier that
+diff --git a/src/orbit/native_llama/client_status.py b/src/orbit/native_llama/client_status.py
+index 1725336..78154a2 100644
+--- a/src/orbit/native_llama/client_status.py
++++ b/src/orbit/native_llama/client_status.py
+@@ -191,10 +191,14 @@ def compatibility_diagnostics(client: "NativeLlamaClient") -> dict[str, object]:
+     if admission is not None:
+         diagnostics["research_admission"] = {
+             "pid": os.getpid(),
+-            "artifact_sha256": admission.artifact_sha256,
++            "artifact_sha256": admission.artifact_set_sha256,
+             "template_sha256": admission.template_sha256,
+             "production_enabled": False,
+         }
++        if admission.engram is not None:
++            diagnostics["research_admission"]["shards_sha256"] = [
++                admission.artifact_sha256, admission.engram.sha256,
++            ]
+     diagnostics["chat_bridge_loaded"] = client.chat_bridge is not None
+     diagnostics["chat_bridge_revision_bound"] = bool(
+         client.chat_bridge is not None and client.chat_bridge.build_identity
+diff --git a/src/orbit/native_llama/paths.py b/src/orbit/native_llama/paths.py
+index a794122..805a9bb 100644
+--- a/src/orbit/native_llama/paths.py
++++ b/src/orbit/native_llama/paths.py
+@@ -87,20 +87,22 @@ def resolve_legacy_paths(
+     model: Path,
+     mmproj: Path | None = None,
+     accelerator: str = "cpu",
++    family_override: str | None = None,
+ ) -> NativeLlamaPaths:
+     resolved_model = model.expanduser().resolve()
+ 
+     if not resolved_model.exists():
+         raise FileNotFoundError(f"model not found: {resolved_model}")
+-    family_name = "legacy"
+-    from .profile_metadata import inspect_gguf_profile
+-    try:
+-        profile = inspect_gguf_profile(resolved_model)
+-        if profile.verified:
+-            family_name = next((m.native_family for m in load_registry()
+-                                if m.profile_id == profile.profile_id), "legacy")
+-    except (OSError, ValueError):
+-        pass
++    family_name = family_override or "legacy"
++    if family_override is None:
++        from .profile_metadata import inspect_gguf_profile
++        try:
++            profile = inspect_gguf_profile(resolved_model)
++            if profile.verified:
++                family_name = next((m.native_family for m in load_registry()
++                                    if m.profile_id == profile.profile_id), "legacy")
++        except (OSError, ValueError):
++            pass
+     from .acceleration import selected_family
+     family = native_family(selected_family(family_name, accelerator))
+     source_root = (_resolve_build_source_root(llama_root) if family.name == "legacy"
+diff --git a/src/orbit/native_llama/research_admission.py b/src/orbit/native_llama/research_admission.py
+index 3dc9e43..22e1d78 100644
+--- a/src/orbit/native_llama/research_admission.py
++++ b/src/orbit/native_llama/research_admission.py
+@@ -8,10 +8,12 @@ from __future__ import annotations
+ from dataclasses import dataclass
+ import hashlib
+ import json
++import os
+ from pathlib import Path
+ import re
+ 
+-from .gguf_split import read_gguf_header, parse_split_name
++from .bindings import LLAMA_LAZY_MODE_ON, LLAMA_LOAD_MODE_MMAP
++from .gguf_split import parse_split_name, read_gguf_header, validate_split_set
+ from .model_contract import ReasoningBehavior
+ from .model_profiles import NativeModelProfile
+ 
+@@ -35,6 +37,68 @@ def _stat_identity(stat) -> tuple[int, int, int, int, int]:
+     return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+ 
+ 
++QWEN4_SSD_LOAD_OPTIONS = {
++    "load_mode": LLAMA_LOAD_MODE_MMAP,
++    "lazy_mode": LLAMA_LAZY_MODE_ON,
++    "load_mtp": False,
++}
++_QWEN4_IQ2_FILENAME = "Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf"
++
++
++@dataclass(frozen=True)
++class ResearchShard:
++    sha256: str
++    size: int
++
++    def __post_init__(self) -> None:
++        _digest(self.sha256)
++        if type(self.size) is not int or self.size <= 0:
++            raise ValueError("research artifact size must be positive")
++
++    def attest(self, path: Path, *, release_file_cache: bool = False, discard=None) -> tuple[int, int, int, int, int]:
++        with path.open("rb") as handle:
++            before = _stat_identity(os.fstat(handle.fileno()))
++            if before[2] != self.size:
++                raise ValueError(f"{path.name}: research artifact size mismatch")
++            digest = hashlib.sha256()
++            advise_cache = release_file_cache and hasattr(os, "posix_fadvise")
++            # Optional advice for the current model only. Evict complete cold
++            # ranges after the last byte in the range has been hashed.
++            cold = iter(discard if discard is not None else ())
++            pending = next(cold, None)
++            if discard is not None:
++                from .load_pacing import LoadPacer
++                blocks = LoadPacer().chunks(handle)
++            else:
++                blocks = iter(lambda: handle.read(8 * 1024 * 1024), b"")
++            for chunk in blocks:
++                digest.update(chunk)
++                if pending is not None:
++                    boundary = handle.tell()
++                    while pending is not None and pending[1] <= boundary:
++                        a, b = pending
++                        try:
++                            if 0 <= a < b:
++                                os.posix_fadvise(handle.fileno(), a, b-a, os.POSIX_FADV_DONTNEED)
++                        except (AttributeError, OSError):
++                            pending = None
++                            break
++                        pending = next(cold, None)
++                if advise_cache:
++                    # The repeated hash scan should not occupy the cache with
++                    # the full 22 GiB before the isolated model can even load.
++                    try:
++                        os.posix_fadvise(handle.fileno(), handle.tell() - len(chunk), len(chunk), os.POSIX_FADV_DONTNEED)
++                    except OSError:
++                        advise_cache = False
++            after = _stat_identity(os.fstat(handle.fileno()))
++        if before != after or _stat_identity(path.stat()) != after:
++            raise ValueError(f"{path.name}: research artifact changed during attestation")
++        if digest.hexdigest() != self.sha256:
++            raise ValueError(f"{path.name}: research artifact SHA-256 mismatch")
++        return after
++
++
+ @dataclass(frozen=True)
+ class ResearchAdmission:
+     artifact_sha256: str
+@@ -45,6 +109,11 @@ class ResearchAdmission:
+     metadata: tuple[tuple[str, str], ...]
+     reasoning_behavior: ReasoningBehavior
+     separated_reasoning: bool
++    engram: ResearchShard | None = None
++
++    def permits_gpu_layers(self, layers: int) -> bool:
++        # This exact research profile has 41 GGUF blocks plus the output slot.
++        return self.engram is not None and type(layers) is int and 1 <= layers <= 42
+ 
+     @classmethod
+     def read(cls, path: Path) -> "ResearchAdmission":
+@@ -56,7 +125,17 @@ class ResearchAdmission:
+         expected = {"version", "artifact_sha256", "artifact_size", "template_sha256",
+                     "model_name", "architecture", "metadata", "reasoning_behavior",
+                     "separated_reasoning"}
+-        if not isinstance(value, dict) or set(value) != expected or type(value["version"]) is not int or value["version"] != 1:
++        if not isinstance(value, dict) or type(value.get("version")) is not int:
++            raise ValueError("unsupported research manifest shape/version")
++        version = value["version"]
++        engram = None
++        if version == 2:
++            expected.add("engram")
++            shard = value.get("engram")
++            if not isinstance(shard, dict) or set(shard) != {"sha256", "size"}:
++                raise ValueError("Qwen4 research requires an exact Engram SHA-256 and size")
++            engram = ResearchShard(shard["sha256"], shard["size"])
++        if version not in (1, 2) or set(value) != expected:
+             raise ValueError("unsupported research manifest shape/version")
+         metadata = value["metadata"]
+         if not isinstance(metadata, dict) or not metadata or any(
+@@ -66,13 +145,11 @@ class ResearchAdmission:
+             raise ValueError("research metadata must contain exact string pairs")
+         return cls(value["artifact_sha256"], value["artifact_size"], value["template_sha256"],
+                    value["model_name"], value["architecture"], tuple(sorted(metadata.items())),
+-                   ReasoningBehavior(value["reasoning_behavior"]), value["separated_reasoning"])
++                   ReasoningBehavior(value["reasoning_behavior"]), value["separated_reasoning"], engram)
+ 
+     def __post_init__(self) -> None:
+-        _digest(self.artifact_sha256)
++        ResearchShard(self.artifact_sha256, self.artifact_size)
+         _digest(self.template_sha256)
+-        if type(self.artifact_size) is not int or self.artifact_size <= 0:
+-            raise ValueError("research artifact size must be positive")
+         if any(not isinstance(s, str) or not s.strip() for s in (self.model_name, self.architecture)):
+             raise ValueError("research model name and architecture are required")
+         if not isinstance(self.reasoning_behavior, ReasoningBehavior) or type(self.separated_reasoning) is not bool:
+@@ -87,26 +164,51 @@ class ResearchAdmission:
+         if len(metadata) != len(self.metadata) or any(metadata.get(k) != v for k, v in required.items()):
+             raise ValueError("research metadata must bind model name and architecture")
+ 
++        if self.engram is not None and (
++            not isinstance(self.engram, ResearchShard)
++            or (self.model_name, self.architecture, metadata.get("general.file_type")) != (
++                "Qwen4-35B-A3B", "qwen4exp", "19",
++            )
++        ):
++            raise ValueError("SSD Engram research requires the Qwen4 UD-IQ2_XXS profile")
++
++    @property
++    def artifact_set_sha256(self) -> str:
++        if self.engram is None:
++            return self.artifact_sha256
++        shards = (self.artifact_size, self.artifact_sha256, self.engram.size, self.engram.sha256)
++        return hashlib.sha256(json.dumps(shards, separators=(",", ":")).encode()).hexdigest()
++
+     @property
+     def profile_id(self) -> str:
+-        return "research-" + self.artifact_sha256
++        return "research-" + self.artifact_set_sha256
++
++    def _shard_paths(self, model: Path) -> tuple[Path, ...]:
++        if self.engram is None:
++            if parse_split_name(model.name) is not None:
++                raise ValueError("research admission currently requires a single-file GGUF")
++            return (model,)
++        if model.name != _QWEN4_IQ2_FILENAME:
++            raise ValueError("SSD Engram research requires the first Qwen4 UD-IQ2_XXS shard")
++        paths = validate_split_set(model)
++        if not paths.complete:
++            raise ValueError("incomplete Qwen4 split GGUF: " + "; ".join(paths.problems))
++        if read_gguf_header(paths.shards[1], keys=frozenset()).tensor_count != 1:
++            raise ValueError("expected one tensor in the Qwen4 Engram shard")
++        return paths.shards
++
++    def _check_attestation(self, paths: tuple[Path, ...], attestation) -> None:
++        if attestation is None or tuple(_stat_identity(path.stat()) for path in paths) != attestation:
++            raise ValueError("research artifact changed before native admission")
+ 
+-    def attest(self, path: Path) -> tuple[int, int, int, int, int]:
+-        if parse_split_name(path.name) is not None:
+-            raise ValueError("research admission currently requires a single-file GGUF")
+-        with path.open("rb") as handle:
+-            import os
+-            before = _stat_identity(os.fstat(handle.fileno()))
+-            if before[2] != self.artifact_size:
+-                raise ValueError("research artifact size mismatch")
+-            digest = hashlib.sha256()
+-            while chunk := handle.read(8 * 1024 * 1024):
+-                digest.update(chunk)
+-            after = _stat_identity(os.fstat(handle.fileno()))
+-        if before != after or _stat_identity(path.stat()) != after:
+-            raise ValueError("research artifact changed during attestation")
+-        if digest.hexdigest() != self.artifact_sha256:
+-            raise ValueError("research artifact SHA-256 mismatch")
++    def attest(self, path: Path, *, discard=None) -> tuple[tuple[int, int, int, int, int], ...]:
++        paths = self._shard_paths(path)
++        shards = (ResearchShard(self.artifact_sha256, self.artifact_size),)
++        if self.engram is not None:
++            shards += (self.engram,)
++        attestation = tuple(shard.attest(part, release_file_cache=self.engram is not None,
++                                         discard=discard if self.engram is None else None)
++                            for shard, part in zip(shards, paths, strict=True))
+         keys = frozenset(dict(self.metadata)) | {"tokenizer.chat_template"}
+         header = read_gguf_header(path, keys=keys)
+         if any(k not in header.kv or str(header.kv[k]) != v for k, v in self.metadata):
+@@ -114,13 +216,11 @@ class ResearchAdmission:
+         template = header.kv.get("tokenizer.chat_template")
+         if not isinstance(template, str) or hashlib.sha256(template.encode()).hexdigest() != self.template_sha256:
+             raise ValueError("research GGUF template mismatch")
+-        if _stat_identity(path.stat()) != after:
+-            raise ValueError("research artifact changed during metadata inspection")
+-        return after
++        self._check_attestation(paths, attestation)
++        return attestation
+ 
+     def profile(self, path: Path, template: str, attestation) -> NativeModelProfile:
+-        if attestation is None or _stat_identity(path.stat()) != attestation:
+-            raise ValueError("research artifact changed before native admission")
++        self._check_attestation(self._shard_paths(path), attestation)
+         if hashlib.sha256(template.encode()).hexdigest() != self.template_sha256:
+             raise ValueError("native research template mismatch")
+         return NativeModelProfile(
+diff --git a/src/orbit/native_llama/vendor/families/mainline_support/LLAMA_PROVENANCE.json b/src/orbit/native_llama/vendor/families/mainline_support/LLAMA_PROVENANCE.json
+index a1cba46..5f4ee4b 100644
+--- a/src/orbit/native_llama/vendor/families/mainline_support/LLAMA_PROVENANCE.json
++++ b/src/orbit/native_llama/vendor/families/mainline_support/LLAMA_PROVENANCE.json
+@@ -3,12 +3,12 @@
+   "upstream_commit": "690b87d88151dbd775bb6eff5581663688785928",
+   "upstream_tag": "b12611",
+   "upstream_build_number": 12611,
+-  "source_tree_sha256": "10942fabccef1059a35a929c2636756c245a8ddbd086a4979f3103a8c516c123",
++  "source_tree_sha256": "77cedcae785b38d499a21a833e295417b7182ae9d9d25b184df6659f79002b09",
+   "patchset_sha256": "07b1a48d13610cc7fc51c63d6bbb0d6be8788f3faaf88a8d66770372ecfb5cb0",
+   "patchset_sha256_algorithm": "orbit-unified-diff-v1",
+   "legacy_patchset_upstream_commit": "41abbfd599fbdd3470fcae0a1fb6530ad8403cd7",
+   "patchset_algorithm": "orbit-patchset-v2",
+-  "patchset_v2_sha256": "a06a69cc8cc0bf3a90b6529f64e48030d4694ae0ebb4e2de74265d01ea34a00e",
++  "patchset_v2_sha256": "d3d5c8dfee29c8af6107f0d600a368256b85cb4a6a9eedb479ad496559dd4e6f",
+   "patched_paths": [
+     "cmake/arm64-linux-clang.cmake",
+     "common/chat-auto-parser-helpers.cpp",
+@@ -40,6 +40,7 @@
+     "ggml/src/ggml-vulkan/vulkan-shaders/rope_head.glsl",
+     "ggml/src/ggml-vulkan/vulkan-shaders/sum_rows.glsl",
+     "src/llama-grammar.cpp",
++    "src/llama-vocab.cpp",
+     "src/llama.cpp",
+     "src/models/deepseek2ocr.cpp",
+     "src/models/deepseek32.cpp",
+@@ -55,6 +56,7 @@
+     "src/models/nomic-bert-moe.cpp",
+     "src/models/nomic-bert.cpp",
+     "src/models/phimoe.cpp",
++    "src/models/qwen4exp.cpp",
+     "tools/CMakeLists.txt",
+     "tools/mtmd/debug/mtmd-debug.cpp",
+     "tools/mtmd/mtmd-image.cpp",
+diff --git a/src/orbit/native_llama/vendor/families/mainline_support/source/llama.cpp/common/parsers/qwen3-coder.cpp b/src/orbit/native_llama/vendor/families/mainline_support/source/llama.cpp/common/parsers/qwen3-coder.cpp
+index 2449cb4..839b5d4 100644
+--- a/src/orbit/native_llama/vendor/families/mainline_support/source/llama.cpp/common/parsers/qwen3-coder.cpp
++++ b/src/orbit/native_llama/vendor/families/mainline_support/source/llama.cpp/common/parsers/qwen3-coder.cpp
+@@ -20,13 +20,28 @@ common_chat_params common_chat_params_init_qwen3_coder(const common_chat_templat
+ 
+     auto is_qwen3_coder  = !supports_reasoning;
+ 
++    // Qwen4 joins the reasoning delimiters and the answer without newlines.
++    bool compact_think = false;
++    if (supports_reasoning) {
++        autoparser::generation_params probe;
++        probe.messages = json::array({ { { "role", "user" }, { "content", "x" } } });
++        probe.add_generation_prompt = true;
++        probe.enable_thinking = false;
++        try {
++            compact_think = string_ends_with(common_chat_template_generation_prompt_impl(tmpl, probe), "<think></think>");
++        } catch (const std::exception &) {
++            // A template that cannot render this probe keeps its ordinary layout.
++        }
++    }
++
+     // Reserved protocol delimiter for reasoning-off variants as well.
+     data.thinking_start_tag = "<think>";
+     if (supports_reasoning) {
+         // Support both </think> and <tool_call> as reasoning end sequences.
+         // The newline variant comes first so it is included in the forced message
+         // <function= is omitted, as it is a workaround for Qwen3-Coder which is not a thinking model
+-        data.thinking_end_tags = { "\n</think>", "</think>", "<tool_call>" };
++        data.thinking_end_tags = compact_think ? std::vector<std::string>{ "</think>", "<tool_call>" }
++                                             : std::vector<std::string>{ "\n</think>", "</think>", "<tool_call>" };
+         data.preserved_tokens.insert(data.preserved_tokens.end(), { "<think>", "</think>" });
+     }
+ 
+@@ -38,6 +53,10 @@ common_chat_params common_chat_params_init_qwen3_coder(const common_chat_templat
+         { COMMON_CHAT_ROLE_SYSTEM,    "<|im_start|>system"                },
+     };
+ 
++    if (compact_think) {
++        data.message_delimiters.add(COMMON_CHAT_ROLE_TOOL, "<|im_start|>tool\n");
++    }
++
+     auto has_tools           = inputs.tools.is_array() && !inputs.tools.empty();
+     auto has_response_format = inputs.json_schema.is_object() && !inputs.json_schema.empty();
+     auto extract_reasoning   = inputs.reasoning_format != COMMON_REASONING_FORMAT_NONE;
+@@ -48,9 +67,9 @@ common_chat_params common_chat_params_init_qwen3_coder(const common_chat_templat
+ 
+         data.generation_prompt = GEN_PREFIX;
+         if (supports_reasoning) {
+-            data.generation_prompt += "<think>\n" + msg.reasoning_content;
++            data.generation_prompt += (compact_think ? "<think>" : "<think>\n") + msg.reasoning_content;
+             if (inputs.continue_final_message == COMMON_CHAT_CONTINUATION_CONTENT) {
+-                data.generation_prompt += "\n</think>\n\n";
++                data.generation_prompt += compact_think ? "</think>" : "\n</think>\n\n";
+             }
+         }
+         if (inputs.continue_final_message == COMMON_CHAT_CONTINUATION_CONTENT) {
+diff --git a/src/orbit/native_llama/vendor/families/mainline_support/source/llama.cpp/src/llama-vocab.cpp b/src/orbit/native_llama/vendor/families/mainline_support/source/llama.cpp/src/llama-vocab.cpp
+index f3e1d01..b3c31a9 100644
+--- a/src/orbit/native_llama/vendor/families/mainline_support/source/llama.cpp/src/llama-vocab.cpp
++++ b/src/orbit/native_llama/vendor/families/mainline_support/source/llama.cpp/src/llama-vocab.cpp
+@@ -2574,6 +2574,11 @@ void llama_vocab::impl::load(llama_model_loader & ml, const LLM_KV & kv) {
+                     tokenizer_pre == "qwen35") {
+                 pre_type = LLAMA_VOCAB_PRE_TYPE_QWEN35;
+                 clean_spaces = false;
++            } else if (
++                    tokenizer_pre == "qwen4") {
++                pre_type = LLAMA_VOCAB_PRE_TYPE_QWEN35;
++                ignore_merges = true;
++                clean_spaces = false;
+             } else if (
+                 tokenizer_pre == "stablelm2") {
+                 pre_type = LLAMA_VOCAB_PRE_TYPE_STABLELM2;
+diff --git a/src/orbit/native_llama/vendor/families/mainline_support/source/llama.cpp/src/models/qwen4exp.cpp b/src/orbit/native_llama/vendor/families/mainline_support/source/llama.cpp/src/models/qwen4exp.cpp
+index 63c9186..f14c3b8 100644
+--- a/src/orbit/native_llama/vendor/families/mainline_support/source/llama.cpp/src/models/qwen4exp.cpp
++++ b/src/orbit/native_llama/vendor/families/mainline_support/source/llama.cpp/src/models/qwen4exp.cpp
+@@ -166,6 +166,7 @@ void llama_model_qwen4exp::load_arch_hparams(llama_model_loader & ml) {
+     }
+ 
+     switch (hparams.n_layer()) {
++        case 40: type = LLM_TYPE_35B_A3B; break;
+         case 48: type = LLM_TYPE_A3B; break;
+         default: type = LLM_TYPE_UNKNOWN;
+     }
+diff --git a/src/orbit/native_server/app.py b/src/orbit/native_server/app.py
+index 33f7ea6..ea9a86c 100644
+--- a/src/orbit/native_server/app.py
++++ b/src/orbit/native_server/app.py
+@@ -4,6 +4,7 @@ from orbit.reasoning import reasoning_effort_scope
+ 
+ import argparse
+ import contextlib
++from orbit.native_llama.expert_map import capture_experts
+ import json
+ import os
+ import select
+@@ -69,6 +70,7 @@ from orbit.native_llama.paths import (
+     resolve_paths,
+ )
+ from orbit.native_llama.prefix_anchor import prefix_anchor_enabled
++from orbit.native_llama.research_admission import QWEN4_SSD_LOAD_OPTIONS
+ from orbit.native_llama.qwen_route_prefix import resolve_qwen_route_prefix_reuse
+ from orbit.native_llama.qwen36_shell_tool_prefix import (
+     exact_qwen36_shell_tool_schema,
+@@ -315,7 +317,7 @@ class OrbitNativeServer:
+             if on_token:
+                 on_token(text)
+ 
+-        with self._model_lock(), reasoning_effort_scope(request.reasoning_effort):
++        with self._model_lock(), reasoning_effort_scope(request.reasoning_effort), capture_experts(self.client) as trace:
+             thinking = self.client.config.thinking if request.thinking is None else request.thinking
+             final_prefix_experiment = request.final_prefix_experiment and _is_final_from_tool_prompt(request.messages)
+             qwen_route_prefix_anchor = (
+@@ -357,6 +359,7 @@ class OrbitNativeServer:
+                     on_token=collect,
+                     should_cancel=should_cancel,
+                 )
++            trace["status"] = "cancelled" if completion.timings.cancelled else "complete"
+         timings = completion.timings
+         content, stopped = trim_at_stop(completion.content, request.stop)
+         stopped = stopped or completion.stopped_by_stop
+@@ -403,7 +406,7 @@ class OrbitNativeServer:
+         )
+ 
+     def continue_current(self, request: ContinueRequest, *, on_token=None, on_progress=None, should_cancel=None) -> dict[str, Any]:
+-        with self._model_lock():
++        with self._model_lock(), capture_experts(self.client) as trace:
+             thinking = self.client.config.thinking if request.thinking is None else request.thinking
+             completion = self.client.continue_chat_text_current_context(
+                 max_tokens=request.max_tokens,
+@@ -413,6 +416,7 @@ class OrbitNativeServer:
+                 on_token=on_token,
+                 should_cancel=should_cancel,
+             )
++            trace["status"] = "cancelled" if completion.timings.cancelled else "complete"
+         timings = completion.timings
+         content, stopped = trim_at_stop(completion.content, request.stop)
+         stopped = stopped or completion.stopped_by_stop
+@@ -572,6 +576,11 @@ class OrbitNativeHandler(BaseHTTPRequestHandler):
+                 capabilities.append("multimodal")
+             self._json({"object": "list", "data": [{"id": state.model_alias, "object": "model", "capabilities": capabilities}]})
+             return
++        if self.path == "/diagnostics/expert-map":
++            # Never acquire the inference lock when sampling a running graph.
++            monitor = getattr(self._state().client, "expert_map", None)
++            self._json(monitor.snapshot() if monitor else {"available": False})
++            return
+         if self.path == "/diagnostics/expert-usage":
+             self._json(self._state().moe_expert_usage_status())
+             return
+@@ -718,6 +727,33 @@ class OrbitNativeHandler(BaseHTTPRequestHandler):
+             return
+ 
+         try:
++            if self.path == "/diagnostics/expert-map":
++                monitor = getattr(self._state().client, "expert_map", None)
++                if not monitor:
++                    self._json({"error": "Expert tracking requires a supported CPU model"}, status=409)
++                    return
++                if self.headers.get("Origin"):
++                    self._json({"error": "Use the local client"}, status=403)
++                    return
++                # A cancelled stream may still hold the inference lock during
++                # cleanup. Disarming the NEXT trace has its own monitor mutex
++                # and never changes the graph or the in-progress capture.
++                if set(payload) == {"enabled"} and payload["enabled"] is False:
++                    monitor.enable(False)
++                    self._json(monitor.snapshot())
++                    return
++                if not self._state().lock.acquire(blocking=False):
++                    self._json({"error": "Wait for the current inference to finish"}, status=409)
++                    return
++                try:
++                    report = monitor.update(payload)
++                except (ValueError, OSError) as exc:
++                    self._json({"error": str(exc)}, status=400)
++                    return
++                finally:
++                    self._state().lock.release()
++                self._json(report or monitor.snapshot())
++                return
+             if self.path == "/tokens/count":
+                 if len(json.dumps(payload, ensure_ascii=False).encode("utf-8")) > 8 * 1024 * 1024:
+                     raise ValueError("token count payload exceeds 8388608 bytes")
+@@ -1346,6 +1382,9 @@ def run_server(argv: list[str] | None = None, *, research_admission=None) -> int
+         args.model is None or args.model_id is not None or args.host != "127.0.0.1"
+     ):
+         raise ValueError("research startup requires an explicit model path on IPv4 loopback")
++    ssd_engram = research_admission is not None and research_admission.engram is not None
++    if ssd_engram and (args.accelerator != "cpu" or args.mmproj is not None):
++        raise ValueError("Qwen4 SSD Engram research requires CPU and text only")
+     if getattr(args, "show_profile", False):
+         # Preview only, and model-aware: it resolves the model the same way a
+         # real start would (explicit path/id, the shared interactive selection,
+@@ -1406,7 +1445,16 @@ def run_server(argv: list[str] | None = None, *, research_admission=None) -> int
+ 
+     paths: NativeLlamaPaths | None = None
+     try:
+-        paths = resolve_bootstrap_paths(args)
++        if research_admission is not None and research_admission.architecture == "qwen4exp":
++            paths = resolve_legacy_paths(model=args.model, family_override="mainline-support")
++            load_options = QWEN4_SSD_LOAD_OPTIONS
++        else:
++            paths = resolve_bootstrap_paths(args)
++            load_options = {
++                "load_mode": qualified.load_mode if qualified is not None else None,
++                "lazy_mode": qualified.lazy_mode if qualified is not None else None,
++                "load_mtp": qualified.load_mtp if qualified is not None else None,
++            }
+         if getattr(args, 'accelerator', 'cpu') == 'intel-gpu':
+             from orbit.native_llama.acceleration import configure_gpu_host
+             host_cpus = configure_gpu_host()
+@@ -1467,9 +1515,7 @@ def run_server(argv: list[str] | None = None, *, research_admission=None) -> int
+                 directional_steering=direction,
+                 directional_steering_scale=direction_scale,
+                 use_extra_bufts=cpu_repack,
+-                load_mode=qualified.load_mode if qualified is not None else None,
+-                lazy_mode=qualified.lazy_mode if qualified is not None else None,
+-                load_mtp=qualified.load_mtp if qualified is not None else None,
++                **load_options,
+             ),
+             **({"research_admission": research_admission} if research_admission is not None else {}),
+         )
+diff --git a/src/orbit/qualification/model_probe.py b/src/orbit/qualification/model_probe.py
+index 95d4eab..dcb69ee 100644
+--- a/src/orbit/qualification/model_probe.py
++++ b/src/orbit/qualification/model_probe.py
+@@ -22,7 +22,7 @@ import time
+ 
+ from orbit.backend.llama_server import LlamaServerBackend
+ from orbit.native_llama.paths import resolve_legacy_paths
+-from orbit.native_llama.research_admission import ResearchAdmission
++from orbit.native_llama.research_admission import QWEN4_SSD_LOAD_OPTIONS, ResearchAdmission
+ from orbit.tool_contract_config import resolve_tool_call_canonical_gate
+ from .model_result import MODEL_QUALIFICATION_CAPABILITIES, ModelQualificationResult
+ from .tool_intent import digest, load_corpus, observe_case, summarize, write_report
+@@ -65,11 +65,14 @@ def _backend_identity(paths) -> dict:
+             if path.is_file()}
+ 
+ 
+-def _server_args(args, port: int) -> list[str]:
+-    return ["--model", str(args.model), "--host", "127.0.0.1", "--port", str(port),
+-            "--ctx", str(args.ctx), "--threads", str(args.threads),
+-            "--threads-batch", str(args.threads_batch), "--batch", str(args.batch),
+-            "--ubatch", str(args.ubatch), "--think", "off", "--repack", "off"]
++def _server_args(args, port: int, *, ssd_engram: bool = False) -> list[str]:
++    result = ["--model", str(args.model), "--host", "127.0.0.1", "--port", str(port),
++              "--ctx", str(args.ctx), "--threads", str(args.threads),
++              "--threads-batch", str(args.threads_batch), "--batch", str(args.batch),
++              "--ubatch", str(args.ubatch), "--think", "off", "--repack", "off"]
++    if ssd_engram:
++        result.append("--verbose-llama-log")
++    return result
+ 
+ 
+ def check_research_server(props: dict, admission: ResearchAdmission, *, pid: int) -> None:
+@@ -78,13 +81,20 @@ def check_research_server(props: dict, admission: ResearchAdmission, *, pid: int
+     if not (props.get("backend") == "orbit-native"
+             and compatibility.get("compatibility_profile") == admission.profile_id
+             and compatibility.get("verified") is False
+-            and research.get("artifact_sha256") == admission.artifact_sha256
++            and research.get("artifact_sha256") == admission.artifact_set_sha256
+             and research.get("template_sha256") == admission.template_sha256
+             and research.get("production_enabled") is False
+             and type(research.get("pid")) is int and research["pid"] == pid
+             and props.get("in_flight") is False):
+         raise ValueError("dedicated research server identity/idle check failed")
+ 
++    if admission.engram is not None and (
++        any(props.get(key) != value for key, value in QWEN4_SSD_LOAD_OPTIONS.items())
++        or props.get("acceleration", {}).get("active") != "cpu"
++        or research.get("shards_sha256") != [admission.artifact_sha256, admission.engram.sha256]
++    ):
++        raise ValueError("dedicated Qwen4 probe did not attest both shards and CPU SSD Engram settings")
++
+ 
+ @contextmanager
+ def managed_server(args, admission: ResearchAdmission, *, script: Path):
+@@ -203,26 +213,29 @@ def run_probe(args, *, script: Path, root: Path) -> int:
+     admission = ResearchAdmission.read(args.identity)
+     # Unique output bundles prevent accidental replacement of retained evidence.
+     args.output.mkdir(parents=True, exist_ok=False)
+-    paths = resolve_legacy_paths(model=args.model)
++    ssd_engram = admission.engram is not None
++    paths = resolve_legacy_paths(model=args.model, family_override="mainline-support" if ssd_engram else None)
+     backend_identity = _backend_identity(paths)
+     if not backend_identity:
+         raise ValueError("no native runtime family available")
+     backend_hash = digest(backend_identity)
+     source_identity = _source_identity(root)
+-    config_hash = digest({"server_args": _server_args(args, 0), "chat_temperature": 0,
+-                          "chat_max_tokens": 1024, "tool_gate": "tool-intent-v1",
++    config_hash = digest({"server_args": _server_args(args, 0, ssd_engram=ssd_engram), "chat_temperature": 0,
++                          "chat_max_tokens": 1024,
++                          "tool_gate": "not-requested" if ssd_engram else "tool-intent-v1",
++                          **(QWEN4_SSD_LOAD_OPTIONS if ssd_engram else {}),
+                           "canonical_gate": True, "prewarm": "off",
+                           "source_sha256": source_identity["sha256"],
+                           "environment_sha256": digest({k: v for k, v in os.environ.items()
+                                                        if k.startswith("ORBIT_")})})
+     results = {name: ModelQualificationResult(
+-        admission.artifact_sha256, backend_hash, config_hash, name, "NOT_RUN",
++        admission.artifact_set_sha256, backend_hash, config_hash, name, "NOT_RUN",
+         "No observation retained for this capability",
+     ) for name in MODEL_QUALIFICATION_CAPABILITIES}
+ 
+     def record(name, status, scope, evidence):
+         evidence_hash = _write(args.output / (name + ".json"), evidence)
+-        results[name] = ModelQualificationResult(admission.artifact_sha256, backend_hash,
++        results[name] = ModelQualificationResult(admission.artifact_set_sha256, backend_hash,
+                                                  config_hash, name, status, scope, evidence_hash)
+ 
+     def save():
+@@ -236,16 +249,25 @@ def run_probe(args, *, script: Path, root: Path) -> int:
+     phase = "load"
+     try:
+         with managed_server(args, admission, script=script) as (base_url, pid, props):
+-            record("load", "PASS", "Dedicated native CPU server loaded this exact artifact; no other capability implied", props)
++            evidence = props
++            if ssd_engram:
++                with (args.output / "server.log").open(encoding="utf-8", errors="replace") as log:
++                    lazy_line = next((line.strip() for line in log if "per_layer_token_embd.weight" in line
++                                      and "lazy read enabled" in line), None)
++                if lazy_line is None:
++                    raise RuntimeError("native loader did not report lazy reading for the Engram tensor")
++                evidence = {**props, "engram_loader_log": lazy_line}
++            record("load", "PASS", "Dedicated native CPU server loaded this exact artifact; no other capability implied", evidence)
+             save()
+             phase = "chat"
+             rows = chat_observations(base_url, admission, pid, output=args.output)
+             record("chat", chat_status(rows), "Five tools-off observations; semantic review of exact responses required", rows)
+             save()
+-            phase = "tool_intent"
+-            report = tool_intent_observations(base_url, admission, pid, root=root, output=args.output)
+-            record("tool_intent", report["status"], report["scope"], report)
+-            save()
++            if not ssd_engram:
++                phase = "tool_intent"
++                report = tool_intent_observations(base_url, admission, pid, root=root, output=args.output)
++                record("tool_intent", report["status"], report["scope"], report)
++                save()
+     except Exception as error:
+         record(phase, "FAIL", "Qualification stage failed; see error and server log", {
+             "error_type": type(error).__name__, "error": str(error),
+@@ -284,7 +306,9 @@ def main(argv=None, *, script: Path) -> int:
+         if args.port is None or not 1 <= args.port <= 65535:
+             parser.error("internal research server requires a port")
+         from orbit.native_server.app import run_server
+-        return run_server(_server_args(args, args.port), research_admission=ResearchAdmission.read(args.identity))
++        admission = ResearchAdmission.read(args.identity)
++        return run_server(_server_args(args, args.port, ssd_engram=admission.engram is not None),
++                          research_admission=admission)
+     if args.output is None:
+         parser.error("--output is required")
+     def timeout(_signum, _frame):

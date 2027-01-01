@@ -6,6 +6,9 @@ import sys
 
 
 def main() -> int:
+    if sys.argv[1:2] == ["experts"]:
+        from orbit.expert_profiles.cli import main as expert_main
+        return expert_main(sys.argv[2:])
     gui = Path(__file__).resolve().parents[2] / "gui"
     configured = os.environ.get("ORBIT_LOCAL_RUNTIME_ROOT")
     active = Path(configured).expanduser() if configured else gui / ".runtime" / "shared-current"

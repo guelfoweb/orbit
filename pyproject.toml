@@ -17,6 +17,7 @@ orbit = "orbit.local_entry:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
+"orbit.expert_profiles" = ["*.json"]
 "orbit.native_llama" = [
   "model_registry.json",
   "vendor/README.md",

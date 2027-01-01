@@ -232,6 +232,7 @@ function updateContext(used) {
   els.compactWrap.classList.toggle("hidden",used === 0);
 }
 function openPanel(title,html) {
+  if (expertPanel) { expertPanel.destroy(); expertPanel=null; }
   if (els.panel.classList.contains("hidden")) lastFocus = document.activeElement;
   $("panel-title").textContent = title;
   els.panel.setAttribute("aria-label",title);
@@ -471,8 +472,20 @@ async function showModels(directionPath, directionScale = -0.5) {
   } catch(error) {if(epoch===panelEpoch)panelError("Models",error);}
 }
 
+let expertPanel=null;
+function labNavigation(experts) {
+  return `<nav class="lab-navigation" aria-label="LAB sections">
+    <a href="/lab" ${experts ? "" : 'aria-current="page"'}>Steering</a>
+    <a href="/lab?tab=experts" ${experts ? 'aria-current="page"' : ""}>Experts</a>
+  </nav>`;
+}
 async function showLab() {
   const epoch = ++panelEpoch;
+  if (new URLSearchParams(location.search).get("tab")==="experts") {
+    openPanel("LAB",labNavigation(true)+'<div id="expert-lab"></div>');
+    expertPanel = new OrbitExperts($("expert-lab"), api, showModels);
+    return;
+  }
   openPanel("LAB","<p class='dim'>Loading LAB…</p>");
   try {
     const [data, registry] = await Promise.all([api("/api/lab"), api("/api/models")]);
@@ -481,7 +494,7 @@ async function showLab() {
     labMaxScales = data.max_scales ?? labMaxScales;
     const models = new Map(registry.models.filter(model => model.selectable && model.model_id)
       .map(model => [model.model_id, model.model]));
-    openPanel("LAB",`<div class="lab-controls">
+    openPanel("LAB",`${labNavigation(false)}<div class="lab-controls">
         <label>Model<select id="lab-model"><option value="">Choose a local model</option>${[...models].map(([id, title]) =>
           `<option value="${esc(id)}">${esc(title)}</option>`).join("")}</select></label>
         <button id="lab-load" data-unavailable="${!registry.can_switch}">Load on CPU</button>
@@ -1356,6 +1369,7 @@ document.addEventListener("keydown",event=>{
   }
 });
 function showWorkspaceRoute() {
+  if (expertPanel) { expertPanel.destroy(); expertPanel=null; }
   labPage = location.pathname === "/lab";
   document.body.classList.toggle("lab-page", labPage);
   document.title = labPage ? "Orbit · LAB" : "Orbit · Workspace";

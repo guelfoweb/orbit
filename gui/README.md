@@ -4,6 +4,17 @@ The browser and terminal use the same Orbit checkout, native server, tool
 executor and evidence store. The browser interface is in English. The model
 answers in the user's language.
 
+## Qwen4 Cyber expert memory
+
+On Linux x86-64, open **LAB → Experts → Memory mode** with the [isolated CPU
+backend](experts/README.md) running. The CLI and web app control one native
+server. A fresh installation uses **Orbit optimized** for the exact Qwen4
+Cyber Q3_K_M artifact. **Adaptive** keeps a private ranking on this computer.
+**Custom** keeps your manual selection separate. Existing v1 profiles stay
+in Custom until you switch. The small preset ships with Orbit. You supply
+the matching GGUF. This is an optional CPU feature, independent of the
+production model registry and tool qualification.
+
 ## Start
 
 Install Orbit in the current checkout following the [project README](../README.md#install-and-quick-start).
