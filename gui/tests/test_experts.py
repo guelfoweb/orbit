@@ -773,6 +773,10 @@ class TraceTests(unittest.TestCase):
         state=SimpleNamespace(backend=SimpleNamespace(base_url='http://localhost:0'),
                               continuation_id=None,busy=Mock())
         events=[]
+        def observe_reply(*args, **kwargs):
+            state.busy.release.assert_called_once()
+            self.assertEqual(events, [None, True, False])
+        handler._send_json.side_effect=observe_reply
         def monitor(url,enabled=None):
             events.append(enabled)
             return dict(available=True,enabled=bool(enabled),status='idle')

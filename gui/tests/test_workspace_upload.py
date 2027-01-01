@@ -8,7 +8,7 @@ from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from gui.server import GuiServer, GuiState, ServerManager
+from gui.server import GuiRequestHandler, GuiServer, GuiState, ServerManager
 from gui.workspace_upload import (
     AttachmentTooLarge,
     MAX_DIRECTION_BYTES,
@@ -27,6 +27,15 @@ class WorkspaceUploadTests(unittest.TestCase):
             manager = ServerManager(base_url="http://127.0.0.1:15321", manages=False)
             state = GuiState(base_url=manager.base_url, workdir=root, manager=manager)
             server = GuiServer(("127.0.0.1", 0), state)
+            responses = []
+
+            class ObserveUpload(GuiRequestHandler):
+                def _send_json(self, payload, status=200):
+                    if self.path == "/api/attachments":
+                        responses.append((status, state.busy.locked()))
+                    super()._send_json(payload, status)
+
+            server.RequestHandlerClass = ObserveUpload
             worker = threading.Thread(target=server.serve_forever, daemon=True)
             worker.start()
             url = f"http://127.0.0.1:{server.server_address[1]}"
@@ -53,6 +62,7 @@ class WorkspaceUploadTests(unittest.TestCase):
                     document = json.load(response)["attachment"]
                     self.assertEqual(response.status, 201)
                 self.assertEqual((root / document["path"]).read_bytes(), b"demo")
+                self.assertEqual(responses, [(403, False)] * 3 + [(201, False)])
             finally:
                 server.shutdown()
                 server.server_close()

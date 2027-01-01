@@ -1868,9 +1868,8 @@ class GuiRequestHandler(BaseHTTPRequestHandler):
                 return
             try:
                 if not direction_upload and not state.settings.can_attach_files:
-                    self._send_json({"error": "Enable Read workspace files to attach files."}, status=403)
-                    return
-                if binary_upload:
+                    response, status = {"error": "Enable Read workspace files to attach files."}, 403
+                elif binary_upload:
                     lengths = self.headers.get_all("Content-Length", [])
                     if len(lengths) != 1 or self.headers.get("Transfer-Encoding"):
                         raise ValueError("The upload requires a single Content-Length.")
@@ -1886,20 +1885,23 @@ class GuiRequestHandler(BaseHTTPRequestHandler):
                         document = store(state.workdir, name, self.rfile, size)
                     finally:
                         self.connection.settimeout(previous_timeout)
+                    response, status = {"attachment": document}, 201
                 else:
                     payload = self._request_payload
                     document = import_document(state.workdir, payload.get("name"), payload.get("content"))
-                self._send_json({"attachment": document}, status=201)
+                    response, status = {"attachment": document}, 201
             except AttachmentTooLarge as exc:
-                self._send_json({"error": str(exc)}, status=413)
+                response, status = {"error": str(exc)}, 413
             except TimeoutError:
-                self._send_json({"error": "The upload timed out."}, status=408)
+                response, status = {"error": "The upload timed out."}, 408
             except ValueError as exc:
-                self._send_json({"error": str(exc)}, status=400)
+                response, status = {"error": str(exc)}, 400
             except OSError:
-                self._send_json({"error": "Could not save the file in the workspace."}, status=500)
+                response, status = {"error": "Could not save the file in the workspace."}, 500
             finally:
                 state.busy.release()
+            # Clients can start the next operation as soon as the response arrives.
+            self._send_json(response, status=status)
             return
 
         if path == "/api/settings":
@@ -1944,11 +1946,12 @@ class GuiRequestHandler(BaseHTTPRequestHandler):
                 payload = self._request_payload
                 if payload.get("action") not in ("apply", "clear", "suggest", "forget", "mode"):
                     raise ValueError("Select or clear an expert profile.")
-                self._send_json(expert_snapshot(state.backend.base_url, payload))
+                response, status = expert_snapshot(state.backend.base_url, payload), 200
             except ValueError as exc:
-                self._send_json({"error": str(exc)}, status=400)
+                response, status = {"error": str(exc)}, 400
             finally:
                 state.busy.release()
+            self._send_json(response, status=status)
             return
         if path in ("/api/lab/experts", "/api/lab/experts/run"):
             self._handle_experts(state, self._request_payload, run=path.endswith("/run"))
@@ -2113,21 +2116,28 @@ class GuiRequestHandler(BaseHTTPRequestHandler):
             return
         if not self._acquire_workspace(state, "Wait for the current operation to finish."):
             return
-        url = state.backend.base_url
-        temporary = False
         try:
-            previous = expert_snapshot(url)
-            if not previous.get("available") or previous.get("status") == "running":
-                self._send_json({"error": "Load a supported Qwen4 model on CPU and wait until it is idle."}, status=409)
-                return
-            current = expert_snapshot(url, enabled)
-            if current.get("enabled") is not enabled:
-                self._send_json({"error": "Could not change tracking. Check the model and try again."}, status=409)
-                return
-            if not run:
-                self._send_json(current)
-                return
-            temporary = not previous["enabled"]
+            response = self._expert_action(state, enabled, run, prompt, limit)
+            status = 200
+        except GuiStreamAbort:
+            response, status = {"error": "Inference stopped. The trace is partial."}, 409
+        except (RecoverableBackendError, OSError, ValueError) as exc:
+            response, status = {"error": str(exc)}, 409
+        finally:
+            state.busy.release()
+        self._send_json(response, status=status)
+
+    def _expert_action(self, state, enabled, run, prompt, limit):
+        url = state.backend.base_url
+        previous = expert_snapshot(url)
+        if not previous.get("available") or previous.get("status") == "running":
+            raise ValueError("Load a supported Qwen4 model on CPU and wait until it is idle.")
+        current = expert_snapshot(url, enabled)
+        if current.get("enabled") is not enabled:
+            raise ValueError("Could not change tracking. Check the model and try again.")
+        if not run:
+            return current
+        try:
             state.abort_event = threading.Event()
             def check_stop(_):
                 if state.abort_event.is_set():
@@ -2137,16 +2147,11 @@ class GuiRequestHandler(BaseHTTPRequestHandler):
             result = backend.chat_stream([{"role": "user", "content": prompt}], tools=None,
                                          temperature=0.0, max_tokens=limit, on_delta=check_stop,
                                          on_progress=check_stop)
-            self._send_json({"answer": result.content, "finish_reason": result.finish_reason,
-                             "completion_tokens": result.completion_tokens})
-        except GuiStreamAbort:
-            self._send_json({"error": "Inference stopped. The trace is partial."}, status=409)
-        except (RecoverableBackendError, OSError, ValueError) as exc:
-            self._send_json({"error": str(exc)}, status=409)
+            return {"answer": result.content, "finish_reason": result.finish_reason,
+                    "completion_tokens": result.completion_tokens}
         finally:
-            if temporary:
+            if not previous["enabled"]:
                 expert_snapshot(url, False)
-            state.busy.release()
 
     def _handle_lab(self, state: GuiState, *, evaluate: bool = False) -> None:
         payload = self._read_json_body() or {}
