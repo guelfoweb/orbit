@@ -1,0 +1,22 @@
+{
+  "version": 1,
+  "artifact_sha256": "93999a8a5ab2e1ba5fc159319ad97042a40f77a8e9c488d2e6412cb41df772c0",
+  "artifact_size": 28613062496,
+  "template_sha256": "fa5c7fb06ab489f810663114f507c0473460162d89721c3b6b85081a1b65da4f",
+  "model_name": "Qwen4-35B-A3B-Cyber",
+  "architecture": "qwen4exp",
+  "metadata": {
+    "general.architecture": "qwen4exp",
+    "general.file_type": "12",
+    "general.name": "Qwen4-35B-A3B-Cyber",
+    "qwen4exp.block_count": "40",
+    "qwen4exp.context_length": "1048576",
+    "qwen4exp.embedding_length": "2048",
+    "qwen4exp.expert_count": "256",
+    "qwen4exp.expert_used_count": "8",
+    "qwen4exp.ple.ngram_size": "3",
+    "tokenizer.ggml.pre": "qwen4"
+  },
+  "reasoning_behavior": "optional",
+  "separated_reasoning": true
+}

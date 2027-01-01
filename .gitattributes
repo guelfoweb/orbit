@@ -4,3 +4,6 @@
 # are part of the patch format and cannot be stripped safely.
 src/orbit/native_llama/vendor/families/mainline_support/source/llama.cpp/** whitespace=-blank-at-eof
 src/orbit/native_llama/vendor/families/mainline_support/source/llama.cpp/vendor/nlohmann/json-deep-nesting.patch whitespace=-blank-at-eof,-blank-at-eol
+
+# Empty patch context lines have a required leading space.
+gui/experts/qwen4-cpu.patch whitespace=-blank-at-eol

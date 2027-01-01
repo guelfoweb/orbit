@@ -67,6 +67,17 @@ model from the browser on [port 8770](http://127.0.0.1:8770/). The GUI defaults
 to **All tools**, which matches `orbit --tools on`. See the
 [GUI guide](gui/README.md) for startup and document follow-ups.
 
+## Qwen4 Cyber expert memory
+
+On Linux x86-64, open **LAB → Experts → Memory mode** with the [isolated CPU
+backend](gui/experts/README.md) running. The CLI and web app control one native
+server. A fresh installation uses **Orbit optimized** for the exact Qwen4
+Cyber Q3_K_M artifact. **Adaptive** keeps a private ranking on this computer.
+**Custom** keeps your manual selection separate. Existing v1 profiles stay
+in Custom until you switch. The small preset ships with Orbit. You supply
+the matching GGUF. This is an optional CPU feature, independent of the
+production model registry and tool qualification.
+
 ## Supported models and qualification
 
 The [model registry](src/orbit/native_llama/model_registry.json) contains these
