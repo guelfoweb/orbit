@@ -132,6 +132,23 @@ class MemoryTests(unittest.TestCase):
         self.assertEqual(b.profile_mode, 'optimized')
         self.assertEqual(b.pairs, [[0,1]])
 
+    def test_stale_custom_editor_cannot_replace_the_manual_profile(self):
+        monitor = ExpertMap.__new__(ExpertMap)
+        monitor.residency = b = self.preset()
+        monitor.status, monitor.identity, monitor.lock = 'idle', IDENTITY, threading.Lock()
+        b.select_mode('custom')
+        b.apply(change([[0,4]]))
+        old = b.file.read_bytes()
+        b.select_mode('adaptive')
+        with self.assertRaisesRegex(ValueError, 'Custom'):
+            monitor.update(dict(change([[0,3]]), action='apply'))
+        self.assertEqual(b.file.read_bytes(), old)
+        self.assertEqual(b.profile_mode, 'adaptive')
+        with patch.object(cli, 'request', return_value=dict(residency=b.snapshot(),artifact_set_sha256=IDENTITY)) as req, \
+                patch('sys.stderr', new_callable=io.StringIO):
+            self.assertEqual(cli.main(['save','--pair','0:3']), 1)
+            self.assertEqual(req.call_count, 1)
+
     def test_bundled_identity_and_complete_numeric_data(self):
         from orbit.expert_profiles import CYBER, bundled
         self.assertIsNone(bundled('a'*64))

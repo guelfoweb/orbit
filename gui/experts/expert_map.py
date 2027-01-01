@@ -86,6 +86,9 @@ class ExpertMap:
             elif payload.get('action') == 'clear':
                 self.residency.release(forget=True)
             elif payload.get('action') == 'apply':
+                # Another client can change modes while the editor is open.
+                if self.residency.profile_mode != 'custom':
+                    raise ValueError("Choose Custom before editing expert memory")
                 if 'run_id' in payload and self.run_id != payload['run_id']:
                     raise ValueError("Trace changed. Check the selection before saving.")
                 self.residency.apply(payload)

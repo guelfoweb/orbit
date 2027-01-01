@@ -166,9 +166,9 @@ def main(argv):
             if action in ('save','cache'):
                 r = d['residency']
                 budget = args.budget_mib
+                if r.get('profile_mode', 'custom') != 'custom':
+                    raise ValueError("Choose Custom before editing expert memory")
                 if action == 'cache':
-                    if r.get('profile_mode', 'custom') != 'custom':
-                        raise ValueError("Choose Custom before editing cache settings")
                     if not r.get('pairs'):
                         raise ValueError("Save a pinned selection before changing its dynamic cache")
                     pairs, budget = r['pairs'], r['budget_mib']
